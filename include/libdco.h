@@ -1,0 +1,316 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/*
+ * libdco — userspace driver for the Linux ovpn kernel module
+ *
+ * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ */
+#ifndef LIBDCO_H
+#define LIBDCO_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Size of the per-direction nonce tail appended by the AEAD cipher */
+#define DCO_NONCE_TAIL_SIZE 8
+
+/**
+ * Operating mode of the ovpn interface.
+ * Must be fixed at creation time.
+ */
+typedef enum {
+    DCO_MODE_P2P = 0, /**< point-to-point (client / static peer) */
+    DCO_MODE_MP  = 1, /**< multi-peer (server) */
+} dco_mode_t;
+
+/** AEAD cipher algorithm for data-channel encryption */
+typedef enum {
+    DCO_CIPHER_NONE,
+    DCO_CIPHER_AES_GCM,
+    DCO_CIPHER_CHACHA20_POLY1305,
+} dco_cipher_t;
+
+/**
+ * Key slot identifier.
+ * The primary slot is used for active encryption; the secondary slot
+ * holds the next key during a renegotiation.  After renegotiation the
+ * caller promotes the secondary to primary via dco_swap_keys().
+ */
+typedef enum {
+    DCO_KEY_SLOT_PRIMARY   = 0,
+    DCO_KEY_SLOT_SECONDARY = 1,
+} dco_key_slot_t;
+
+/** Reason the kernel deleted a peer */
+typedef enum {
+    DCO_DEL_PEER_REASON_TEARDOWN,
+    DCO_DEL_PEER_REASON_USERSPACE,
+    DCO_DEL_PEER_REASON_EXPIRED,
+    DCO_DEL_PEER_REASON_TRANSPORT_ERROR,
+    DCO_DEL_PEER_REASON_TRANSPORT_DISCONNECT,
+} dco_del_peer_reason_t;
+
+/** Per-peer traffic counters, delivered by the peer_stats callback */
+struct dco_peer_stats {
+    uint64_t link_rx_bytes;
+    uint64_t link_tx_bytes;
+    uint64_t link_rx_packets;
+    uint64_t link_tx_packets;
+    uint64_t vpn_rx_bytes;
+    uint64_t vpn_tx_bytes;
+    uint64_t vpn_rx_packets;
+    uint64_t vpn_tx_packets;
+};
+
+/**
+ * Asynchronous event callbacks.
+ *
+ * All callbacks are invoked from within dco_process_events().  The
+ * @user_data pointer is the one passed to dco_new().
+ *
+ * Implementations must not call dco_process_events() re-entrantly.
+ * Calling dco_del_peer() from within peer_del() is permitted.
+ * Calling dco_get_peer_stats() from within any callback is silently
+ * ignored (the lock guard returns 0 without sending the request).
+ *
+ * Any callback may be NULL if the event is not of interest.
+ */
+struct dco_callbacks {
+    /** Kernel removed a peer (keepalive timeout, transport error, …) */
+    void (*peer_del)(uint32_t peer_id, dco_del_peer_reason_t reason,
+                     void *user_data);
+
+    /** Peer's remote endpoint changed (UDP roaming / NAT rebinding) */
+    void (*peer_float)(uint32_t peer_id,
+                       const struct sockaddr *addr, socklen_t addrlen,
+                       void *user_data);
+
+    /**
+     * Kernel requests a key rotation for this peer.
+     * The caller should install a new key in the secondary slot and,
+     * once ready, call dco_swap_keys().
+     */
+    void (*key_swap_needed)(uint32_t peer_id, int key_id,
+                            void *user_data);
+
+    /**
+     * Peer statistics, delivered after dco_get_peer_stats() or
+     * dco_get_all_peer_stats() completes.
+     */
+    void (*peer_stats)(uint32_t peer_id,
+                       const struct dco_peer_stats *stats,
+                       void *user_data);
+};
+
+/** Opaque library handle */
+typedef struct dco_context dco_context_t;
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * dco_new - create a new ovpn interface and initialise the library
+ *
+ * Creates a network interface of type "ovpn" with the given @ifname and
+ * @mode, opens a generic-netlink socket and subscribes to kernel event
+ * notifications.
+ *
+ * @ifname     interface name to create (e.g. "tun0")
+ * @mode       DCO_MODE_P2P for client/p2p, DCO_MODE_MP for server
+ * @cbs        callback table; individual entries may be NULL
+ * @user_data  opaque pointer forwarded verbatim to every callback
+ *
+ * @return  allocated handle on success; NULL on failure with errno set
+ */
+dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
+                        const struct dco_callbacks *cbs, void *user_data);
+
+/**
+ * dco_free - destroy the ovpn interface and release all resources
+ *
+ * Deletes the network interface created by dco_new() and closes the
+ * netlink socket.  The handle must not be used after this call.
+ */
+void dco_free(dco_context_t *dco);
+
+/* ------------------------------------------------------------------ */
+/* Event loop integration                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * dco_get_fd - return the file descriptor to poll for kernel events
+ *
+ * Add the returned fd to an event loop (epoll, poll, select, …) and
+ * call dco_process_events() when it becomes readable.
+ *
+ * @return  fd ≥ 0, or -1 on error
+ */
+int dco_get_fd(dco_context_t *dco);
+
+/**
+ * dco_process_events - read and dispatch pending kernel notifications
+ *
+ * Processes all messages currently available on the netlink socket and
+ * fires the appropriate dco_callbacks.  Non-blocking: returns as soon
+ * as no more messages are available.
+ *
+ * @return  0 on success, negative errno on fatal error
+ */
+int dco_process_events(dco_context_t *dco);
+
+/* ------------------------------------------------------------------ */
+/* Peer management                                                      */
+/* ------------------------------------------------------------------ */
+
+/**
+ * dco_new_peer - register a new peer with the kernel
+ *
+ * @peer_id    caller-assigned identifier; must be unique per interface
+ *             (the netlink handle reported in events and used by the
+ *             other peer calls).
+ * @tx_id      peer-id stamped on outgoing data packets, as requested by
+ *             the remote.  Pass the same value as @peer_id when no
+ *             asymmetric id was negotiated (the attribute is then
+ *             omitted, preserving compatibility with kernels that lack
+ *             asymmetric-id support).  Range 0..16777215 (24-bit).
+ * @rx_id      peer-id matched on data packets received from this peer.
+ *             Pass the same value as @peer_id for the default symmetric
+ *             behaviour (the attribute is then omitted, as for @tx_id).
+ *             Unlike @peer_id it need not be unique: peers may share an
+ *             rx_id as long as each is attached to its own socket — the
+ *             kernel then disambiguates them by the receiving socket.
+ *             This is how several remote servers that independently
+ *             chose (and stamp) the same peer-id can coexist on one
+ *             MP interface.  Range 0..16777215 (24-bit).
+ * @socket_fd  the UDP or TCP socket file descriptor for this peer
+ * @local      local endpoint address (may be NULL for TCP)
+ * @remote     remote endpoint address (may be NULL for TCP)
+ * @vpn_ipv4   peer's inner VPN IPv4 address (may be NULL)
+ * @vpn_ipv6   peer's inner VPN IPv6 address (may be NULL)
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+                 uint32_t rx_id, int socket_fd,
+                 const struct sockaddr *local,
+                 const struct sockaddr *remote,
+                 const struct in_addr *vpn_ipv4,
+                 const struct in6_addr *vpn_ipv6);
+
+/**
+ * dco_set_peer - configure keepalive parameters for a peer
+ *
+ * Pass 0 to disable a timer, -1 to leave the current value unchanged.
+ * @mss is reserved for future MSS clamping support and currently ignored.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_set_peer(dco_context_t *dco, uint32_t peer_id,
+                 int keepalive_interval, int keepalive_timeout, int mss);
+
+/**
+ * dco_del_peer - remove a peer from the kernel
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_del_peer(dco_context_t *dco, uint32_t peer_id);
+
+/**
+ * dco_get_peer_stats - request traffic statistics for one peer
+ *
+ * Synchronous: blocks until the kernel reply is received, then invokes
+ * the peer_stats callback before returning.  If called from within a
+ * dco_process_events() callback the call is a no-op (returns 0).
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_get_peer_stats(dco_context_t *dco, uint32_t peer_id);
+
+/**
+ * dco_get_all_peer_stats - request statistics for all peers (MP mode)
+ *
+ * Issues a netlink dump; the peer_stats callback is invoked once per
+ * peer.  Same re-entrancy rules as dco_get_peer_stats() apply.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_get_all_peer_stats(dco_context_t *dco);
+
+/* ------------------------------------------------------------------ */
+/* Key management                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * dco_new_key - install a data-channel key for a peer
+ *
+ * @peer_id             target peer
+ * @key_id              key identifier (0–7, matching the OpenVPN key-id)
+ * @slot                DCO_KEY_SLOT_PRIMARY or DCO_KEY_SLOT_SECONDARY
+ * @cipher              cipher algorithm
+ * @encrypt_key         raw encryption key material
+ * @encrypt_key_len     length of @encrypt_key in bytes
+ * @encrypt_nonce_tail  DCO_NONCE_TAIL_SIZE bytes; nonce suffix for encryption
+ * @decrypt_key         raw decryption key material
+ * @decrypt_key_len     length of @decrypt_key in bytes
+ * @decrypt_nonce_tail  DCO_NONCE_TAIL_SIZE bytes; nonce suffix for decryption
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
+                dco_key_slot_t slot, dco_cipher_t cipher,
+                const uint8_t *encrypt_key, size_t encrypt_key_len,
+                const uint8_t *encrypt_nonce_tail,
+                const uint8_t *decrypt_key, size_t decrypt_key_len,
+                const uint8_t *decrypt_nonce_tail);
+
+/**
+ * dco_swap_keys - atomically promote the secondary key to primary
+ *
+ * The previous primary key moves to the secondary slot and will be
+ * removed on the next dco_del_key() call.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_swap_keys(dco_context_t *dco, uint32_t peer_id);
+
+/**
+ * dco_del_key - remove the key in a given slot for a peer
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot);
+
+/* ------------------------------------------------------------------ */
+/* Introspection                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * dco_is_available - check whether the ovpn kernel module is loaded
+ *
+ * @return  1 if the module is present and the genl family resolves,
+ *          0 otherwise
+ */
+int dco_is_available(void);
+
+/**
+ * dco_get_version - return a string identifying the kernel module version
+ *
+ * For the in-tree ovpn module (Linux ≥ 6.16) returns the kernel release
+ * string.  For the backports module reads /sys/module/ovpn/version.
+ * Returns "N/A" if the module is not loaded.
+ *
+ * The returned pointer is valid until the next call to dco_get_version().
+ */
+const char *dco_get_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LIBDCO_H */

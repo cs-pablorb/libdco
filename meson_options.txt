@@ -1,0 +1,2 @@
+option('examples', type : 'boolean', value : false,
+  description : 'Build example programs')
