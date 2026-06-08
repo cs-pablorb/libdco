@@ -67,8 +67,8 @@ static struct rtattr *rtnl_buf_tail(struct rtnl_buf *buf)
 static void rtnl_buf_put_str(struct rtnl_buf *buf, uint16_t type,
 			     const char *str)
 {
-	size_t slen = strlen(str) + 1;
 	struct rtattr *rta = rtnl_buf_tail(buf);
+	size_t slen = strlen(str) + 1;
 
 	rta->rta_type = type;
 	rta->rta_len = RTA_LENGTH(slen);
@@ -443,9 +443,9 @@ static int handle_key_swap_ntf(struct dco_context *dco, struct nlattr *attrs[])
  */
 static int mcast_family_handler(struct nl_msg *msg, void *arg)
 {
-	struct dco_context *dco = arg;
 	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
 	struct nlattr *tb[CTRL_ATTR_MAX + 1];
+	struct dco_context *dco = arg;
 
 	nla_parse(tb, CTRL_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
 		  genlmsg_attrlen(gnlh, 0), NULL);
