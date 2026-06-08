@@ -41,13 +41,16 @@
 #include <linux/if_link.h>
 
 /*
- * Pending async event state.
+ * Pending async event.
  *
- * The netlink message handler populates these fields when a kernel
- * notification arrives.  After the handler returns, dco_process_events()
- * inspects msg_type and fires the appropriate callback.
+ * libnl is not re-entrant, so a netlink message handler may not fire a
+ * user callback directly: it builds one of these and queues it, and the
+ * callbacks fire from dco_drain_pending() AFTER nl_recvmsgs() returns.
  *
- * Fields are only valid when msg_type != 0.
+ * A queue (not a single slot) is required because one nl_recvmsgs()
+ * batch can carry several notifications, and notifications can arrive
+ * interleaved with a synchronous command's reply — both would otherwise
+ * clobber a single slot before it is ever dispatched.
  */
 struct dco_pending_event {
     int      type;
@@ -55,9 +58,11 @@ struct dco_pending_event {
     int      key_id;
     uint32_t del_reason;
     struct sockaddr_storage float_addr;
-    struct dco_peer_stats   stats;
-    bool     has_stats;
 };
+
+/* Max notifications buffered between two dispatch points.  Generous: one
+ * nl_recvmsgs() batch holds far fewer in practice. */
+#define DCO_PENDING_MAX 64
 
 struct dco_context {
     struct nl_sock *nl_sock;
@@ -73,8 +78,12 @@ struct dco_context {
 
     int  status;   /* drives synchronous cmd completion: 1 = pending   */
     bool locked;   /* re-entrancy guard: set while inside nl_recvmsgs() */
+    bool draining; /* re-entrancy guard for dco_drain_pending()         */
 
-    struct dco_pending_event pending;
+    /* FIFO ring of deferred notifications awaiting dispatch */
+    struct dco_pending_event pending[DCO_PENDING_MAX];
+    unsigned pending_head;   /* index of the next event to dispatch */
+    unsigned pending_count;  /* number of queued events             */
 
     struct dco_callbacks cbs;
     void *user_data;

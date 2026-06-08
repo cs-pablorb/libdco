@@ -11,6 +11,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <linux/if_link.h>
 #include <linux/netlink.h>
 #include <linux/ovpn.h>
@@ -309,6 +310,23 @@ static bool iface_check(struct dco_context *dco, struct nlattr *attrs[])
     return nla_get_u32(attrs[OVPN_A_IFINDEX]) == dco->ifindex;
 }
 
+/* Queue a deferred notification for later dispatch (see dco_drain_pending).
+ * Called from message handlers inside nl_recvmsgs(), where firing a user
+ * callback directly would re-enter the non-re-entrant libnl. */
+static void pending_push(struct dco_context *dco,
+                         const struct dco_pending_event *ev)
+{
+    if (dco->pending_count >= DCO_PENDING_MAX) {
+        fprintf(stderr, "libdco: pending event queue full, dropping "
+                        "notification (type %d peer %u)\n",
+                ev->type, ev->peer_id);
+        return;
+    }
+    unsigned tail = (dco->pending_head + dco->pending_count) % DCO_PENDING_MAX;
+    dco->pending[tail] = *ev;
+    dco->pending_count++;
+}
+
 static int handle_peer_del_ntf(struct dco_context *dco,
                                 struct nlattr *attrs[])
 {
@@ -322,9 +340,12 @@ static int handle_peer_del_ntf(struct dco_context *dco,
     if (!tb[OVPN_A_PEER_ID] || !tb[OVPN_A_PEER_DEL_REASON])
         return NL_STOP;
 
-    dco->pending.type       = OVPN_CMD_PEER_DEL_NTF;
-    dco->pending.peer_id    = nla_get_u32(tb[OVPN_A_PEER_ID]);
-    dco->pending.del_reason = nla_get_u32(tb[OVPN_A_PEER_DEL_REASON]);
+    struct dco_pending_event ev = {
+        .type       = OVPN_CMD_PEER_DEL_NTF,
+        .peer_id    = nla_get_u32(tb[OVPN_A_PEER_ID]),
+        .del_reason = nla_get_u32(tb[OVPN_A_PEER_DEL_REASON]),
+    };
+    pending_push(dco, &ev);
     return NL_OK;
 }
 
@@ -341,8 +362,8 @@ static int handle_peer_float_ntf(struct dco_context *dco,
     if (!tb[OVPN_A_PEER_ID] || !tb[OVPN_A_PEER_REMOTE_PORT])
         return NL_STOP;
 
-    struct sockaddr_storage *ss = &dco->pending.float_addr;
-    memset(ss, 0, sizeof(*ss));
+    struct dco_pending_event ev = { .type = OVPN_CMD_PEER_FLOAT_NTF };
+    struct sockaddr_storage *ss = &ev.float_addr;
 
     if (tb[OVPN_A_PEER_REMOTE_IPV4]) {
         struct sockaddr_in *a4 = (struct sockaddr_in *)ss;
@@ -365,8 +386,8 @@ static int handle_peer_float_ntf(struct dco_context *dco,
         return NL_STOP;
     }
 
-    dco->pending.type    = OVPN_CMD_PEER_FLOAT_NTF;
-    dco->pending.peer_id = nla_get_u32(tb[OVPN_A_PEER_ID]);
+    ev.peer_id = nla_get_u32(tb[OVPN_A_PEER_ID]);
+    pending_push(dco, &ev);
     return NL_OK;
 }
 
@@ -383,9 +404,12 @@ static int handle_key_swap_ntf(struct dco_context *dco,
     if (!tb[OVPN_A_KEYCONF_PEER_ID] || !tb[OVPN_A_KEYCONF_KEY_ID])
         return NL_STOP;
 
-    dco->pending.type    = OVPN_CMD_KEY_SWAP_NTF;
-    dco->pending.peer_id = nla_get_u32(tb[OVPN_A_KEYCONF_PEER_ID]);
-    dco->pending.key_id  = nla_get_u16(tb[OVPN_A_KEYCONF_KEY_ID]);
+    struct dco_pending_event ev = {
+        .type    = OVPN_CMD_KEY_SWAP_NTF,
+        .peer_id = nla_get_u32(tb[OVPN_A_KEYCONF_PEER_ID]),
+        .key_id  = nla_get_u16(tb[OVPN_A_KEYCONF_KEY_ID]),
+    };
+    pending_push(dco, &ev);
     return NL_OK;
 }
 
@@ -515,21 +539,72 @@ struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd)
     return msg;
 }
 
+static void dco_drain_pending(struct dco_context *dco);
+
+/* Safety bound so a never-arriving reply cannot hang the caller forever */
+#define DCO_REPLY_TIMEOUT_MS 5000
+
 /*
  * Send @msg synchronously: wait until the kernel ACKs or returns an
- * error.  Frees @msg before returning.
+ * error.  Frees @msg before returning.  Returns 0 on success or a
+ * negative errno.
+ *
+ * The socket is non-blocking and shared with the peers multicast group,
+ * so we poll() between receive batches (rather than busy-spinning) and
+ * any notifications that arrive interleaved with the reply are queued
+ * and dispatched once the command completes.
  */
 int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
                      const char *prefix)
 {
+    int fd = nl_socket_get_fd(dco->nl_sock);
+    int ret;
+
     dco->status = 1;
-    nl_send_auto(dco->nl_sock, msg);
+    ret = nl_send_auto(dco->nl_sock, msg);
     nlmsg_free(msg);
+    if (ret < 0) {
+        fprintf(stderr, "libdco %s: nl_send failed: %s\n",
+                prefix, nl_geterror(ret));
+        dco->status = 0;
+        dco_drain_pending(dco);
+        return -EIO;
+    }
 
-    while (dco->status == 1)
-        dco_nl_recvmsgs(dco, prefix);
+    while (dco->status == 1) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int p = poll(&pfd, 1, DCO_REPLY_TIMEOUT_MS);
+        if (p < 0) {
+            if (errno == EINTR)
+                continue;
+            ret = -errno;
+            fprintf(stderr, "libdco %s: poll failed: %s\n",
+                    prefix, strerror(errno));
+            dco->status = 0;
+            dco_drain_pending(dco);
+            return ret;
+        }
+        if (p == 0) {
+            fprintf(stderr, "libdco %s: timed out waiting for kernel reply\n",
+                    prefix);
+            dco->status = 0;
+            dco_drain_pending(dco);
+            return -ETIMEDOUT;
+        }
 
-    return dco->status;
+        ret = dco_nl_recvmsgs(dco, prefix);
+        if (ret < 0 && ret != -NLE_INTR && ret != -NLE_AGAIN) {
+            /* fatal receive error: stop, don't spin forever */
+            dco->status = 0;
+            dco_drain_pending(dco);
+            return ret;
+        }
+    }
+
+    ret = dco->status;
+    /* dispatch any notifications collected alongside the reply */
+    dco_drain_pending(dco);
+    return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -702,10 +777,9 @@ int dco_get_fd(dco_context_t *dco)
  * Fire the appropriate callback for the pending event that was populated
  * by a message handler, then clear the pending state.
  */
-static void dispatch_pending(struct dco_context *dco)
+static void dispatch_one(struct dco_context *dco,
+                         const struct dco_pending_event *ev)
 {
-    struct dco_pending_event *ev = &dco->pending;
-
     switch (ev->type) {
     case OVPN_CMD_PEER_DEL_NTF:
         if (dco->cbs.peer_del)
@@ -735,19 +809,35 @@ static void dispatch_pending(struct dco_context *dco)
     default:
         break;
     }
+}
 
-    ev->type = 0;
+/*
+ * Fire callbacks for all queued notifications, in arrival order.  Runs
+ * with the libnl lock released, so a callback may legitimately issue a
+ * synchronous command (e.g. dco_del_peer from peer_del); that nested
+ * call may enqueue more events but its own drain returns immediately
+ * thanks to @draining, and this outer loop picks them up.  Each event is
+ * copied out before its callback runs, so the queue may be mutated
+ * (re-entrantly) during dispatch without invalidating it.
+ */
+static void dco_drain_pending(struct dco_context *dco)
+{
+    if (dco->draining)
+        return;
+    dco->draining = true;
+    while (dco->pending_count > 0) {
+        struct dco_pending_event ev = dco->pending[dco->pending_head];
+        dco->pending_head = (dco->pending_head + 1) % DCO_PENDING_MAX;
+        dco->pending_count--;
+        dispatch_one(dco, &ev);
+    }
+    dco->draining = false;
 }
 
 int dco_process_events(dco_context_t *dco)
 {
-    dco->pending.type = 0;
-
     int ret = dco_nl_recvmsgs(dco, __func__);
-
-    if (dco->pending.type)
-        dispatch_pending(dco);
-
+    dco_drain_pending(dco);
     return ret;
 }
 
@@ -898,17 +988,19 @@ static int get_peer_stats_impl(dco_context_t *dco, uint32_t peer_id, bool dump)
     if (!msg)
         return -ENOMEM;
 
-    struct nlattr *peer_nest = nla_nest_start(msg, OVPN_A_PEER);
-    if (!peer_nest)
-        goto err;
-
     if (dump) {
+        /* The PEER_GET dump policy only permits OVPN_A_IFINDEX (already
+         * added by dco_nlmsg_create); an OVPN_A_PEER nest here would be
+         * rejected with EINVAL by strict dump validation. */
         nlmsg_hdr(msg)->nlmsg_flags |= NLM_F_DUMP;
     } else {
+        struct nlattr *peer_nest = nla_nest_start(msg, OVPN_A_PEER);
+        if (!peer_nest)
+            goto err;
         if (nla_put_u32(msg, OVPN_A_PEER_ID, peer_id) < 0)
             goto err;
+        nla_nest_end(msg, peer_nest);
     }
-    nla_nest_end(msg, peer_nest);
 
     return dco_nl_msg_send(dco, msg, __func__);
 
