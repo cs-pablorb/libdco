@@ -53,40 +53,41 @@
  * clobber a single slot before it is ever dispatched.
  */
 struct dco_pending_event {
-    int      type;
-    uint32_t peer_id;
-    int      key_id;
-    uint32_t del_reason;
-    struct sockaddr_storage float_addr;
+	int type;
+	uint32_t peer_id;
+	int key_id;
+	uint32_t del_reason;
+	struct sockaddr_storage float_addr;
 };
 
 /* Max notifications buffered between two dispatch points.  Generous: one
- * nl_recvmsgs() batch holds far fewer in practice. */
+ * nl_recvmsgs() batch holds far fewer in practice.
+ */
 #define DCO_PENDING_MAX 64
 
 struct dco_context {
-    struct nl_sock *nl_sock;
-    struct nl_cb   *nl_cb;
+	struct nl_sock *nl_sock;
+	struct nl_cb *nl_cb;
 
-    int ovpn_dco_id;    /* genl family id for "ovpn"   */
-    int ovpn_mcast_id;  /* multicast group id "peers"  */
-    int ctrlid;         /* nlctrl family id            */
+	int ovpn_dco_id; /* genl family id for "ovpn"   */
+	int ovpn_mcast_id; /* multicast group id "peers"  */
+	int ctrlid; /* nlctrl family id            */
 
-    unsigned int ifindex;
-    dco_mode_t   mode;
-    char         ifname[IFNAMSIZ];
+	unsigned int ifindex;
+	dco_mode_t mode;
+	char ifname[IFNAMSIZ];
 
-    int  status;   /* drives synchronous cmd completion: 1 = pending   */
-    bool locked;   /* re-entrancy guard: set while inside nl_recvmsgs() */
-    bool draining; /* re-entrancy guard for dco_drain_pending()         */
+	int status; /* drives synchronous cmd completion: 1 = pending   */
+	bool locked; /* re-entrancy guard: set while inside nl_recvmsgs() */
+	bool draining; /* re-entrancy guard for dco_drain_pending()         */
 
-    /* FIFO ring of deferred notifications awaiting dispatch */
-    struct dco_pending_event pending[DCO_PENDING_MAX];
-    unsigned pending_head;   /* index of the next event to dispatch */
-    unsigned pending_count;  /* number of queued events             */
+	/* FIFO ring of deferred notifications awaiting dispatch */
+	struct dco_pending_event pending[DCO_PENDING_MAX];
+	unsigned int pending_head; /* index of the next event to dispatch */
+	unsigned int pending_count; /* number of queued events             */
 
-    struct dco_callbacks cbs;
-    void *user_data;
+	struct dco_callbacks cbs;
+	void *user_data;
 };
 
 /* ------------------------------------------------------------------ */
@@ -94,8 +95,8 @@ struct dco_context {
 /* ------------------------------------------------------------------ */
 
 struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd);
-int            dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
-                                const char *prefix);
-int            dco_nl_recvmsgs(struct dco_context *dco, const char *prefix);
+int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
+		    const char *prefix);
+int dco_nl_recvmsgs(struct dco_context *dco, const char *prefix);
 
 #endif /* DCO_PRIVATE_H */

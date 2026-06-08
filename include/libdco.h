@@ -24,15 +24,15 @@ extern "C" {
  * Must be fixed at creation time.
  */
 typedef enum {
-    DCO_MODE_P2P = 0, /**< point-to-point (client / static peer) */
-    DCO_MODE_MP  = 1, /**< multi-peer (server) */
+	DCO_MODE_P2P = 0, /**< point-to-point (client / static peer) */
+	DCO_MODE_MP = 1, /**< multi-peer (server) */
 } dco_mode_t;
 
 /** AEAD cipher algorithm for data-channel encryption */
 typedef enum {
-    DCO_CIPHER_NONE,
-    DCO_CIPHER_AES_GCM,
-    DCO_CIPHER_CHACHA20_POLY1305,
+	DCO_CIPHER_NONE,
+	DCO_CIPHER_AES_GCM,
+	DCO_CIPHER_CHACHA20_POLY1305,
 } dco_cipher_t;
 
 /**
@@ -42,29 +42,29 @@ typedef enum {
  * caller promotes the secondary to primary via dco_swap_keys().
  */
 typedef enum {
-    DCO_KEY_SLOT_PRIMARY   = 0,
-    DCO_KEY_SLOT_SECONDARY = 1,
+	DCO_KEY_SLOT_PRIMARY = 0,
+	DCO_KEY_SLOT_SECONDARY = 1,
 } dco_key_slot_t;
 
 /** Reason the kernel deleted a peer */
 typedef enum {
-    DCO_DEL_PEER_REASON_TEARDOWN,
-    DCO_DEL_PEER_REASON_USERSPACE,
-    DCO_DEL_PEER_REASON_EXPIRED,
-    DCO_DEL_PEER_REASON_TRANSPORT_ERROR,
-    DCO_DEL_PEER_REASON_TRANSPORT_DISCONNECT,
+	DCO_DEL_PEER_REASON_TEARDOWN,
+	DCO_DEL_PEER_REASON_USERSPACE,
+	DCO_DEL_PEER_REASON_EXPIRED,
+	DCO_DEL_PEER_REASON_TRANSPORT_ERROR,
+	DCO_DEL_PEER_REASON_TRANSPORT_DISCONNECT,
 } dco_del_peer_reason_t;
 
 /** Per-peer traffic counters, delivered by the peer_stats callback */
 struct dco_peer_stats {
-    uint64_t link_rx_bytes;
-    uint64_t link_tx_bytes;
-    uint64_t link_rx_packets;
-    uint64_t link_tx_packets;
-    uint64_t vpn_rx_bytes;
-    uint64_t vpn_tx_bytes;
-    uint64_t vpn_rx_packets;
-    uint64_t vpn_tx_packets;
+	uint64_t link_rx_bytes;
+	uint64_t link_tx_bytes;
+	uint64_t link_rx_packets;
+	uint64_t link_tx_packets;
+	uint64_t vpn_rx_bytes;
+	uint64_t vpn_tx_bytes;
+	uint64_t vpn_rx_packets;
+	uint64_t vpn_tx_packets;
 };
 
 /**
@@ -81,30 +81,27 @@ struct dco_peer_stats {
  * Any callback may be NULL if the event is not of interest.
  */
 struct dco_callbacks {
-    /** Kernel removed a peer (keepalive timeout, transport error, …) */
-    void (*peer_del)(uint32_t peer_id, dco_del_peer_reason_t reason,
-                     void *user_data);
+	/** Kernel removed a peer (keepalive timeout, transport error, …) */
+	void (*peer_del)(uint32_t peer_id, dco_del_peer_reason_t reason,
+			 void *user_data);
 
-    /** Peer's remote endpoint changed (UDP roaming / NAT rebinding) */
-    void (*peer_float)(uint32_t peer_id,
-                       const struct sockaddr *addr, socklen_t addrlen,
-                       void *user_data);
+	/** Peer's remote endpoint changed (UDP roaming / NAT rebinding) */
+	void (*peer_float)(uint32_t peer_id, const struct sockaddr *addr,
+			   socklen_t addrlen, void *user_data);
 
-    /**
-     * Kernel requests a key rotation for this peer.
-     * The caller should install a new key in the secondary slot and,
-     * once ready, call dco_swap_keys().
-     */
-    void (*key_swap_needed)(uint32_t peer_id, int key_id,
-                            void *user_data);
+	/**
+	 * Kernel requests a key rotation for this peer.
+	 * The caller should install a new key in the secondary slot and,
+	 * once ready, call dco_swap_keys().
+	 */
+	void (*key_swap_needed)(uint32_t peer_id, int key_id, void *user_data);
 
-    /**
-     * Peer statistics, delivered after dco_get_peer_stats() or
-     * dco_get_all_peer_stats() completes.
-     */
-    void (*peer_stats)(uint32_t peer_id,
-                       const struct dco_peer_stats *stats,
-                       void *user_data);
+	/**
+	 * Peer statistics, delivered after dco_get_peer_stats() or
+	 * dco_get_all_peer_stats() completes.
+	 */
+	void (*peer_stats)(uint32_t peer_id, const struct dco_peer_stats *stats,
+			   void *user_data);
 };
 
 /** Opaque library handle */
@@ -129,7 +126,7 @@ typedef struct dco_context dco_context_t;
  * @return  allocated handle on success; NULL on failure with errno set
  */
 dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
-                        const struct dco_callbacks *cbs, void *user_data);
+		       const struct dco_callbacks *cbs, void *user_data);
 
 /**
  * dco_free - destroy the ovpn interface and release all resources
@@ -197,11 +194,9 @@ int dco_process_events(dco_context_t *dco);
  * @return  0 on success, negative errno on failure
  */
 int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
-                 uint32_t rx_id, int socket_fd,
-                 const struct sockaddr *local,
-                 const struct sockaddr *remote,
-                 const struct in_addr *vpn_ipv4,
-                 const struct in6_addr *vpn_ipv6);
+		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
+		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
+		 const struct in6_addr *vpn_ipv6);
 
 /**
  * dco_set_peer - configure keepalive parameters for a peer
@@ -211,8 +206,8 @@ int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_set_peer(dco_context_t *dco, uint32_t peer_id,
-                 int keepalive_interval, int keepalive_timeout, int mss);
+int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
+		 int keepalive_timeout, int mss);
 
 /**
  * dco_del_peer - remove a peer from the kernel
@@ -263,11 +258,10 @@ int dco_get_all_peer_stats(dco_context_t *dco);
  * @return  0 on success, negative errno on failure
  */
 int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
-                dco_key_slot_t slot, dco_cipher_t cipher,
-                const uint8_t *encrypt_key, size_t encrypt_key_len,
-                const uint8_t *encrypt_nonce_tail,
-                const uint8_t *decrypt_key, size_t decrypt_key_len,
-                const uint8_t *decrypt_nonce_tail);
+		dco_key_slot_t slot, dco_cipher_t cipher,
+		const uint8_t *encrypt_key, size_t encrypt_key_len,
+		const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
+		size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail);
 
 /**
  * dco_swap_keys - atomically promote the secondary key to primary
