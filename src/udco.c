@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: MPL-2.0
+/*
+ * libdco — userspace data-plane backend ("udco")
+ *
+ * Implements the libdco API without the ovpn kernel module: data packets
+ * are encrypted/decrypted in userspace and moved between a tun device and
+ * the peers' UDP sockets.  Wire format, nonce construction, replay window,
+ * keepalive and RPF semantics mirror the kernel module (drivers/net/ovpn),
+ * so a udco instance is wire-compatible with kernel DCO and with stock
+ * OpenVPN.
+ *
+ *   DATA_V2 AEAD packet:
+ *     [ op(4): opcode(5) | key_id(3) | peer_id(24), big endian ]
+ *     [ packet id (4, big endian) ]
+ *     [ auth tag (16) ]
+ *     [ ciphertext ]
+ *   AAD   = op ‖ packet id (8 bytes)
+ *   nonce = packet id ‖ per-direction 8-byte nonce tail (12 bytes)
+ *
+ * Unlike the kernel, udco cannot intercept data packets below the owner's
+ * UDP sockets: the API consumer keeps reading its sockets and feeds any
+ * P_DATA_* datagram in via dco_rx().  The tun-side TX path and the timers
+ * run from dco_process_events() (epoll fd: tun + 1s timerfd), so all
+ * callbacks fire from within dco_process_events(), as the API promises.
+ *
+ * Intended for platforms without the ovpn module — most notably Android,
+ * where the data plane must run in userspace over the fd provided by
+ * VpnService (tun-fd injection lands with the Android port).
+ *
+ * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ */
+
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <arpa/inet.h>
+#include <linux/if_tun.h>
+#include <net/if.h>
+#include <sys/epoll.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/timerfd.h>
+
+#include <openssl/evp.h>
+
+#include "dco_private.h"
+
+#define UDCO_MAX_PEERS 32
+
+/* DATA_V2 framing (mirrors drivers/net/ovpn/proto.h) */
+#define UDCO_OP_DATA_V2 9
+#define UDCO_OP_SIZE 4
+#define UDCO_PKTID_SIZE 4
+#define UDCO_TAG_SIZE 16
+#define UDCO_NONCE_SIZE 12
+#define UDCO_HDR_SIZE (UDCO_OP_SIZE + UDCO_PKTID_SIZE + UDCO_TAG_SIZE)
+
+/* Tunnel MTU: mirrors the kernel device default, 1500 minus the DATA_V2
+ * AEAD header and the worst-case outer encapsulation (UDP/TCP + IPv4/v6).
+ */
+#define UDCO_MTU (1500 - (UDCO_HDR_SIZE + 20 + 40))
+
+#define UDCO_MAX_PKT 4096
+/* Cap per process_events() call so one busy tun cannot starve the caller */
+#define UDCO_TX_BURST 256
+
+/* Ask for a rekey once the 32-bit packet-id space gets low.  (The kernel
+ * only notifies on outright exhaustion; warning early is strictly safer
+ * and the consumer's reneg timer normally rotates keys long before.)
+ */
+#define UDCO_PKTID_WARN 0xFF000000u
+
+/* OpenVPN data-channel keepalive magic (drivers/net/ovpn/io.c) */
+#define UDCO_KEEPALIVE_SIZE 16
+static const uint8_t udco_keepalive_msg[UDCO_KEEPALIVE_SIZE] = {
+	0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
+	0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48
+};
+
+/* 256-bit sliding replay window, as in the kernel's pktid_recv */
+#define UDCO_REPLAY_WINDOW 256
+
+struct udco_key {
+	bool valid;
+	uint8_t key_id;
+	EVP_CIPHER_CTX *enc;
+	EVP_CIPHER_CTX *dec;
+	uint8_t enc_tail[DCO_NONCE_TAIL_SIZE];
+	uint8_t dec_tail[DCO_NONCE_TAIL_SIZE];
+
+	uint32_t tx_pktid; /* last id used; 0 = none yet */
+	bool swap_notified;
+
+	/* replay window: highest id seen + bitmap of the ids below it */
+	uint32_t rx_max;
+	uint64_t rx_window[UDCO_REPLAY_WINDOW / 64];
+};
+
+struct udco_peer {
+	bool used;
+	uint32_t peer_id; /* unique local handle */
+	uint32_t tx_id; /* stamped on TX */
+	uint32_t rx_id; /* matched on RX (per socket) */
+	int sockfd;
+	struct sockaddr_storage remote;
+	socklen_t remote_len;
+
+	bool has_vpn4, has_vpn6;
+	struct in_addr vpn4;
+	struct in6_addr vpn6;
+
+	struct udco_key keys[2]; /* [DCO_KEY_SLOT_PRIMARY/SECONDARY] */
+
+	int keepalive_interval; /* seconds, 0 = off */
+	int keepalive_timeout; /* seconds, 0 = off */
+	time_t last_tx, last_rx;
+
+	struct dco_peer_stats stats;
+};
+
+struct udco {
+	int tun_fd;
+	int epoll_fd;
+	int timer_fd;
+	struct udco_peer peers[UDCO_MAX_PEERS];
+};
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+static uint32_t get_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | p[3];
+}
+
+static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
+{
+	for (int i = 0; i < UDCO_MAX_PEERS; i++)
+		if (u->peers[i].used && u->peers[i].peer_id == peer_id)
+			return &u->peers[i];
+	return NULL;
+}
+
+/* Inner-IP routing/RPF: find the peer owning a VPN address */
+static struct udco_peer *peer_by_vpn4(struct udco *u, const uint8_t *addr)
+{
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *p = &u->peers[i];
+
+		if (p->used && p->has_vpn4 &&
+		    memcmp(&p->vpn4, addr, 4) == 0)
+			return p;
+	}
+	return NULL;
+}
+
+static struct udco_peer *peer_by_vpn6(struct udco *u, const uint8_t *addr)
+{
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *p = &u->peers[i];
+
+		if (p->used && p->has_vpn6 &&
+		    memcmp(&p->vpn6, addr, 16) == 0)
+			return p;
+	}
+	return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Key slots                                                            */
+/* ------------------------------------------------------------------ */
+
+static void key_clear(struct udco_key *k)
+{
+	EVP_CIPHER_CTX_free(k->enc);
+	EVP_CIPHER_CTX_free(k->dec);
+	memset(k, 0, sizeof(*k));
+}
+
+static const EVP_CIPHER *cipher_for(dco_cipher_t cipher, size_t klen)
+{
+	if (cipher != DCO_CIPHER_AES_GCM)
+		return NULL; /* AES-GCM only (what the API consumer uses) */
+	switch (klen) {
+	case 16:
+		return EVP_aes_128_gcm();
+	case 24:
+		return EVP_aes_192_gcm();
+	case 32:
+		return EVP_aes_256_gcm();
+	default:
+		return NULL;
+	}
+}
+
+static int key_setup(struct udco_key *k, int key_id, dco_cipher_t cipher,
+		     const uint8_t *ekey, size_t eklen, const uint8_t *etail,
+		     const uint8_t *dkey, size_t dklen, const uint8_t *dtail)
+{
+	const EVP_CIPHER *ec = cipher_for(cipher, eklen);
+	const EVP_CIPHER *dc = cipher_for(cipher, dklen);
+
+	if (!ec || !dc)
+		return -EINVAL;
+
+	key_clear(k);
+	k->enc = EVP_CIPHER_CTX_new();
+	k->dec = EVP_CIPHER_CTX_new();
+	if (!k->enc || !k->dec)
+		goto err;
+
+	/* Bind cipher + key once; per-packet calls only reset the IV */
+	if (EVP_EncryptInit_ex(k->enc, ec, NULL, NULL, NULL) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(k->enc, EVP_CTRL_GCM_SET_IVLEN,
+				UDCO_NONCE_SIZE, NULL) != 1 ||
+	    EVP_EncryptInit_ex(k->enc, NULL, NULL, ekey, NULL) != 1)
+		goto err;
+	if (EVP_DecryptInit_ex(k->dec, dc, NULL, NULL, NULL) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(k->dec, EVP_CTRL_GCM_SET_IVLEN,
+				UDCO_NONCE_SIZE, NULL) != 1 ||
+	    EVP_DecryptInit_ex(k->dec, NULL, NULL, dkey, NULL) != 1)
+		goto err;
+
+	memcpy(k->enc_tail, etail, DCO_NONCE_TAIL_SIZE);
+	memcpy(k->dec_tail, dtail, DCO_NONCE_TAIL_SIZE);
+	k->key_id = (uint8_t)key_id;
+	k->valid = true;
+	return 0;
+
+err:
+	key_clear(k);
+	return -ENOMEM;
+}
+
+/* Select the RX key slot whose key_id matches the packet's */
+static struct udco_key *key_for_rx(struct udco_peer *p, uint8_t key_id)
+{
+	for (int s = 0; s < 2; s++)
+		if (p->keys[s].valid && p->keys[s].key_id == key_id)
+			return &p->keys[s];
+	return NULL;
+}
+
+/*
+ * Sliding-window replay check (mirrors the kernel's pktid_recv): accept
+ * ids above the highest seen (advancing the window), reject duplicates
+ * and anything older than the window.
+ */
+static int replay_check(struct udco_key *k, uint32_t id)
+{
+	if (id == 0)
+		return -EINVAL; /* identifies the first, never-reused id */
+
+	if (id > k->rx_max) {
+		uint32_t shift = id - k->rx_max;
+		int words = UDCO_REPLAY_WINDOW / 64;
+
+		if (shift >= UDCO_REPLAY_WINDOW) {
+			memset(k->rx_window, 0, sizeof(k->rx_window));
+		} else {
+			while (shift >= 64) {
+				for (int w = words - 1; w > 0; w--)
+					k->rx_window[w] = k->rx_window[w - 1];
+				k->rx_window[0] = 0;
+				shift -= 64;
+			}
+			if (shift) {
+				for (int w = words - 1; w > 0; w--)
+					k->rx_window[w] =
+						(k->rx_window[w] << shift) |
+						(k->rx_window[w - 1] >>
+						 (64 - shift));
+				k->rx_window[0] <<= shift;
+			}
+		}
+		k->rx_max = id;
+		k->rx_window[0] |= 1; /* bit 0 = rx_max itself */
+		return 0;
+	}
+
+	uint32_t diff = k->rx_max - id;
+
+	if (diff >= UDCO_REPLAY_WINDOW)
+		return -ERANGE; /* too old */
+	if (k->rx_window[diff / 64] & (1ULL << (diff % 64)))
+		return -EEXIST; /* replay */
+	k->rx_window[diff / 64] |= 1ULL << (diff % 64);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* TX path: encrypt one payload and send it to a peer                   */
+/* ------------------------------------------------------------------ */
+
+static int udco_peer_tx(struct dco_context *dco, struct udco_peer *p,
+			const uint8_t *payload, size_t plen)
+{
+	struct udco_key *k = &p->keys[DCO_KEY_SLOT_PRIMARY];
+	uint8_t out[UDCO_HDR_SIZE + UDCO_MAX_PKT];
+	uint8_t iv[UDCO_NONCE_SIZE];
+	int outl = 0, finl = 0;
+
+	if (!k->valid || plen > UDCO_MAX_PKT)
+		return -EINVAL;
+
+	uint32_t pktid = ++k->tx_pktid;
+
+	if (pktid == 0) {
+		/* 32-bit id space exhausted: the key is dead */
+		k->tx_pktid--;
+		if (!k->swap_notified && dco->cbs.key_swap_needed) {
+			k->swap_notified = true;
+			dco->cbs.key_swap_needed(p->peer_id, k->key_id,
+						 dco->user_data);
+		}
+		return -ERANGE;
+	}
+	if (pktid >= UDCO_PKTID_WARN && !k->swap_notified &&
+	    dco->cbs.key_swap_needed) {
+		k->swap_notified = true;
+		dco->cbs.key_swap_needed(p->peer_id, k->key_id,
+					 dco->user_data);
+	}
+
+	/* header: op word + packet id; AAD covers exactly these 8 bytes */
+	put_be32(out, ((uint32_t)UDCO_OP_DATA_V2 << 27) |
+			      ((uint32_t)k->key_id << 24) |
+			      (p->tx_id & 0xFFFFFF));
+	put_be32(out + UDCO_OP_SIZE, pktid);
+
+	/* nonce = packet id ‖ enc nonce tail */
+	put_be32(iv, pktid);
+	memcpy(iv + UDCO_PKTID_SIZE, k->enc_tail, DCO_NONCE_TAIL_SIZE);
+
+	uint8_t *tag = out + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
+	uint8_t *ct = tag + UDCO_TAG_SIZE;
+
+	if (EVP_EncryptInit_ex(k->enc, NULL, NULL, NULL, iv) != 1 ||
+	    EVP_EncryptUpdate(k->enc, NULL, &outl, out,
+			      UDCO_OP_SIZE + UDCO_PKTID_SIZE) != 1 ||
+	    EVP_EncryptUpdate(k->enc, ct, &outl, payload, (int)plen) != 1 ||
+	    EVP_EncryptFinal_ex(k->enc, ct + outl, &finl) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(k->enc, EVP_CTRL_GCM_GET_TAG, UDCO_TAG_SIZE,
+				tag) != 1)
+		return -EIO;
+
+	ssize_t n = sendto(p->sockfd, out, UDCO_HDR_SIZE + plen, 0,
+			   (const struct sockaddr *)&p->remote, p->remote_len);
+
+	if (n < 0)
+		return -errno;
+
+	p->last_tx = time(NULL);
+	p->stats.link_tx_packets++;
+	p->stats.link_tx_bytes += (uint64_t)n;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tun-side TX: route by inner destination, encrypt, send               */
+/* ------------------------------------------------------------------ */
+
+static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
+			size_t len)
+{
+	struct udco *u = dco->udco;
+	struct udco_peer *p = NULL;
+
+	if (len < 1)
+		return;
+
+	/* Route on the inner destination address, like the kernel's MP
+	 * mode: dst must be a registered peer VPN address.
+	 */
+	uint8_t ver = pkt[0] >> 4;
+
+	if (ver == 4 && len >= 20)
+		p = peer_by_vpn4(u, pkt + 16);
+	else if (ver == 6 && len >= 40)
+		p = peer_by_vpn6(u, pkt + 24);
+	if (!p)
+		return; /* no route to a peer: drop */
+
+	if (udco_peer_tx(dco, p, pkt, len) == 0) {
+		p->stats.vpn_tx_packets++;
+		p->stats.vpn_tx_bytes += len;
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* RX path: one P_DATA datagram handed in by the API consumer           */
+/* ------------------------------------------------------------------ */
+
+int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
+	    size_t len, const struct sockaddr *src, socklen_t srclen)
+{
+	struct udco *u = dco->udco;
+	uint8_t plain[UDCO_MAX_PKT];
+	uint8_t iv[UDCO_NONCE_SIZE];
+	int outl = 0, finl = 0;
+
+	(void)src;
+	(void)srclen;
+
+	if (len < UDCO_HDR_SIZE || len - UDCO_HDR_SIZE > sizeof(plain))
+		return -EINVAL;
+
+	uint32_t op = get_be32(pkt);
+	uint8_t opcode = (uint8_t)(op >> 27);
+	uint8_t key_id = (op >> 24) & 0x7;
+	uint32_t rx_id = op & 0xFFFFFF;
+
+	if (opcode != UDCO_OP_DATA_V2)
+		return -EPROTONOSUPPORT; /* DATA_V1 not supported */
+
+	/*
+	 * Find the peer: match on rx_id; when several peers share an rx_id
+	 * (multiple remote servers that independently assigned the same
+	 * peer-id) the receiving socket breaks the tie — same rules as the
+	 * kernel's by-rx_id lookup.
+	 */
+	struct udco_peer *p = NULL;
+	int candidates = 0;
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *t = &u->peers[i];
+
+		if (!t->used || t->rx_id != rx_id)
+			continue;
+		candidates++;
+		if (t->sockfd == socket_fd) {
+			p = t;
+			break;
+		}
+		if (!p)
+			p = t;
+	}
+	if (!p || (candidates > 1 && p->sockfd != socket_fd))
+		return -ENOENT;
+
+	struct udco_key *k = key_for_rx(p, key_id);
+
+	if (!k)
+		return -ENOENT;
+
+	/* nonce = wire packet id ‖ dec nonce tail; AAD = op ‖ packet id */
+	memcpy(iv, pkt + UDCO_OP_SIZE, UDCO_PKTID_SIZE);
+	memcpy(iv + UDCO_PKTID_SIZE, k->dec_tail, DCO_NONCE_TAIL_SIZE);
+
+	const uint8_t *tag = pkt + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
+	const uint8_t *ct = tag + UDCO_TAG_SIZE;
+	size_t ctlen = len - UDCO_HDR_SIZE;
+
+	if (EVP_DecryptInit_ex(k->dec, NULL, NULL, NULL, iv) != 1 ||
+	    EVP_DecryptUpdate(k->dec, NULL, &outl, pkt,
+			      UDCO_OP_SIZE + UDCO_PKTID_SIZE) != 1 ||
+	    EVP_DecryptUpdate(k->dec, plain, &outl, ct, (int)ctlen) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(k->dec, EVP_CTRL_GCM_SET_TAG, UDCO_TAG_SIZE,
+				(void *)(uintptr_t)tag) != 1 ||
+	    EVP_DecryptFinal_ex(k->dec, plain + outl, &finl) != 1)
+		return -EBADMSG; /* authentication failure */
+
+	size_t plen = (size_t)outl + (size_t)finl;
+
+	if (replay_check(k, get_be32(pkt + UDCO_OP_SIZE)) < 0)
+		return -EEXIST;
+
+	/* any authenticated packet refreshes the keepalive deadline */
+	p->last_rx = time(NULL);
+	p->stats.link_rx_packets++;
+	p->stats.link_rx_bytes += len;
+
+	/* keepalive: consumed here, never delivered to the tun */
+	if (plen == UDCO_KEEPALIVE_SIZE &&
+	    memcmp(plain, udco_keepalive_msg, UDCO_KEEPALIVE_SIZE) == 0)
+		return 0;
+
+	if (plen < 1)
+		return -EINVAL;
+
+	/* Reverse-path check, as in the kernel's MP mode: the inner source
+	 * must be the VPN address registered for THIS peer.
+	 */
+	uint8_t ver = plain[0] >> 4;
+	struct udco_peer *owner = NULL;
+
+	if (ver == 4 && plen >= 20)
+		owner = peer_by_vpn4(u, plain + 12);
+	else if (ver == 6 && plen >= 40)
+		owner = peer_by_vpn6(u, plain + 8);
+	else
+		return -EPROTONOSUPPORT;
+	if (dco->mode == DCO_MODE_MP && owner != p)
+		return -EXDEV; /* RPF drop */
+
+	if (write(u->tun_fd, plain, plen) < 0)
+		return -errno;
+
+	p->stats.vpn_rx_packets++;
+	p->stats.vpn_rx_bytes += plen;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Timers: keepalive TX + peer expiry                                   */
+/* ------------------------------------------------------------------ */
+
+static void udco_timer_tick(struct dco_context *dco)
+{
+	struct udco *u = dco->udco;
+	time_t now = time(NULL);
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *p = &u->peers[i];
+
+		if (!p->used)
+			continue;
+
+		if (p->keepalive_timeout > 0 &&
+		    now - p->last_rx >= p->keepalive_timeout) {
+			uint32_t peer_id = p->peer_id;
+
+			/* clear the slot BEFORE the callback, like the
+			 * kernel, whose notification also follows removal
+			 */
+			key_clear(&p->keys[0]);
+			key_clear(&p->keys[1]);
+			memset(p, 0, sizeof(*p));
+			if (dco->cbs.peer_del)
+				dco->cbs.peer_del(peer_id,
+						  DCO_DEL_PEER_REASON_EXPIRED,
+						  dco->user_data);
+			continue;
+		}
+
+		if (p->keepalive_interval > 0 &&
+		    now - p->last_tx >= p->keepalive_interval)
+			udco_peer_tx(dco, p, udco_keepalive_msg,
+				     UDCO_KEEPALIVE_SIZE);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Event loop integration                                               */
+/* ------------------------------------------------------------------ */
+
+int udco_get_fd(struct dco_context *dco)
+{
+	return dco->udco->epoll_fd;
+}
+
+int udco_process_events(struct dco_context *dco)
+{
+	struct udco *u = dco->udco;
+	struct epoll_event evs[8];
+	int n;
+
+	while ((n = epoll_wait(u->epoll_fd, evs, 8, 0)) > 0) {
+		for (int e = 0; e < n; e++) {
+			if (evs[e].data.fd == u->tun_fd) {
+				uint8_t pkt[UDCO_MAX_PKT];
+				ssize_t len;
+				int burst = 0;
+
+				while (burst++ < UDCO_TX_BURST &&
+				       (len = read(u->tun_fd, pkt,
+						   sizeof(pkt))) > 0)
+					udco_tun_tx(dco, pkt, (size_t)len);
+			} else if (evs[e].data.fd == u->timer_fd) {
+				uint64_t ticks;
+
+				if (read(u->timer_fd, &ticks,
+					 sizeof(ticks)) > 0)
+					udco_timer_tick(dco);
+			}
+		}
+		/* level-triggered: a capped tun burst re-arms by itself */
+		if (n < (int)(sizeof(evs) / sizeof(evs[0])))
+			break;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Peer management                                                      */
+/* ------------------------------------------------------------------ */
+
+int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
+		  uint32_t rx_id, int socket_fd, const struct sockaddr *remote,
+		  const struct in_addr *vpn_ipv4, const struct in6_addr *vpn_ipv6)
+{
+	struct udco *u = dco->udco;
+	struct udco_peer *p = NULL;
+
+	if (peer_by_id(u, peer_id))
+		return -EEXIST;
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *t = &u->peers[i];
+
+		/* same (rx_id, socket) as an existing peer would make one
+		 * of the two unreachable — reject, like the kernel
+		 */
+		if (t->used && t->rx_id == rx_id && t->sockfd == socket_fd)
+			return -EEXIST;
+		if (!t->used && !p)
+			p = t;
+	}
+	if (!p)
+		return -ENOSPC;
+	if (!remote)
+		return -EINVAL;
+
+	memset(p, 0, sizeof(*p));
+	p->peer_id = peer_id;
+	p->tx_id = tx_id & 0xFFFFFF;
+	p->rx_id = rx_id & 0xFFFFFF;
+	p->sockfd = socket_fd;
+	p->remote_len = remote->sa_family == AF_INET6 ?
+				sizeof(struct sockaddr_in6) :
+				sizeof(struct sockaddr_in);
+	memcpy(&p->remote, remote, p->remote_len);
+	if (vpn_ipv4) {
+		p->vpn4 = *vpn_ipv4;
+		p->has_vpn4 = true;
+	}
+	if (vpn_ipv6) {
+		p->vpn6 = *vpn_ipv6;
+		p->has_vpn6 = true;
+	}
+	p->last_tx = p->last_rx = time(NULL);
+	p->used = true;
+	return 0;
+}
+
+int udco_set_peer(struct dco_context *dco, uint32_t peer_id,
+		  int keepalive_interval, int keepalive_timeout)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+	if (keepalive_interval >= 0)
+		p->keepalive_interval = keepalive_interval;
+	if (keepalive_timeout >= 0)
+		p->keepalive_timeout = keepalive_timeout;
+	return 0;
+}
+
+int udco_del_peer(struct dco_context *dco, uint32_t peer_id)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+	key_clear(&p->keys[0]);
+	key_clear(&p->keys[1]);
+	memset(p, 0, sizeof(*p));
+	return 0;
+}
+
+int udco_get_peer_stats(struct dco_context *dco, uint32_t peer_id)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+	if (dco->cbs.peer_stats)
+		dco->cbs.peer_stats(p->peer_id, &p->stats, dco->user_data);
+	return 0;
+}
+
+int udco_get_all_peer_stats(struct dco_context *dco)
+{
+	struct udco *u = dco->udco;
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++)
+		if (u->peers[i].used && dco->cbs.peer_stats)
+			dco->cbs.peer_stats(u->peers[i].peer_id,
+					    &u->peers[i].stats,
+					    dco->user_data);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Key management                                                       */
+/* ------------------------------------------------------------------ */
+
+int udco_new_key(struct dco_context *dco, uint32_t peer_id, int key_id,
+		 dco_key_slot_t slot, dco_cipher_t cipher,
+		 const uint8_t *encrypt_key, size_t encrypt_key_len,
+		 const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
+		 size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+	if (slot != DCO_KEY_SLOT_PRIMARY && slot != DCO_KEY_SLOT_SECONDARY)
+		return -EINVAL;
+	return key_setup(&p->keys[slot], key_id, cipher, encrypt_key,
+			 encrypt_key_len, encrypt_nonce_tail, decrypt_key,
+			 decrypt_key_len, decrypt_nonce_tail);
+}
+
+int udco_swap_keys(struct dco_context *dco, uint32_t peer_id)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+
+	struct udco_key tmp = p->keys[DCO_KEY_SLOT_PRIMARY];
+
+	p->keys[DCO_KEY_SLOT_PRIMARY] = p->keys[DCO_KEY_SLOT_SECONDARY];
+	p->keys[DCO_KEY_SLOT_SECONDARY] = tmp;
+	return 0;
+}
+
+int udco_del_key(struct dco_context *dco, uint32_t peer_id,
+		 dco_key_slot_t slot)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+	if (slot != DCO_KEY_SLOT_PRIMARY && slot != DCO_KEY_SLOT_SECONDARY)
+		return -EINVAL;
+	key_clear(&p->keys[slot]);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lifecycle                                                            */
+/* ------------------------------------------------------------------ */
+
+static int tun_open(const char *ifname)
+{
+	struct ifreq ifr;
+	int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+
+	if (fd < 0)
+		return -errno;
+
+	memset(&ifr, 0, sizeof(ifr));
+	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+	if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
+		int err = -errno;
+
+		close(fd);
+		return err;
+	}
+
+	/* mirror the kernel device's default MTU */
+	int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+	if (s >= 0) {
+		ifr.ifr_mtu = UDCO_MTU;
+		ioctl(s, SIOCSIFMTU, &ifr);
+		close(s);
+	}
+	return fd;
+}
+
+int udco_init(struct dco_context *dco)
+{
+	struct udco *u = calloc(1, sizeof(*u));
+
+	if (!u)
+		return -ENOMEM;
+	u->tun_fd = u->epoll_fd = u->timer_fd = -1;
+	dco->udco = u;
+
+	u->tun_fd = tun_open(dco->ifname);
+	if (u->tun_fd < 0) {
+		fprintf(stderr, "libdco: udco: cannot open tun %s: %s\n",
+			dco->ifname, strerror(-u->tun_fd));
+		goto err;
+	}
+
+	u->timer_fd = timerfd_create(CLOCK_MONOTONIC,
+				     TFD_NONBLOCK | TFD_CLOEXEC);
+	if (u->timer_fd < 0)
+		goto err;
+
+	struct itimerspec its = {
+		.it_interval = { .tv_sec = 1 },
+		.it_value = { .tv_sec = 1 },
+	};
+
+	if (timerfd_settime(u->timer_fd, 0, &its, NULL) < 0)
+		goto err;
+
+	u->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+	if (u->epoll_fd < 0)
+		goto err;
+
+	struct epoll_event ev = { .events = EPOLLIN };
+
+	ev.data.fd = u->tun_fd;
+	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->tun_fd, &ev) < 0)
+		goto err;
+	ev.data.fd = u->timer_fd;
+	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->timer_fd, &ev) < 0)
+		goto err;
+
+	return 0;
+
+err:
+	udco_free(dco);
+	return -errno;
+}
+
+void udco_free(struct dco_context *dco)
+{
+	struct udco *u = dco->udco;
+
+	if (!u)
+		return;
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		if (u->peers[i].used) {
+			key_clear(&u->peers[i].keys[0]);
+			key_clear(&u->peers[i].keys[1]);
+		}
+	}
+	if (u->epoll_fd >= 0)
+		close(u->epoll_fd);
+	if (u->timer_fd >= 0)
+		close(u->timer_fd);
+	if (u->tun_fd >= 0)
+		close(u->tun_fd); /* the tun device vanishes with the fd */
+	free(u);
+	dco->udco = NULL;
+}

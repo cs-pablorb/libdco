@@ -88,6 +88,12 @@ struct dco_context {
 
 	struct dco_callbacks cbs;
 	void *user_data;
+
+	/* Userspace data-plane backend state; non-NULL selects the udco
+	 * backend (udco.c) and every public entry point dispatches to it
+	 * instead of the kernel/netlink implementation.
+	 */
+	struct udco *udco;
 };
 
 /* ------------------------------------------------------------------ */
@@ -98,5 +104,33 @@ struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd);
 int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 		    const char *prefix);
 int dco_nl_recvmsgs(struct dco_context *dco, const char *prefix);
+
+/* ------------------------------------------------------------------ */
+/* Userspace data-plane backend (implemented in udco.c)                 */
+/* ------------------------------------------------------------------ */
+
+int udco_init(struct dco_context *dco);
+void udco_free(struct dco_context *dco);
+int udco_get_fd(struct dco_context *dco);
+int udco_process_events(struct dco_context *dco);
+int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
+		  uint32_t rx_id, int socket_fd, const struct sockaddr *remote,
+		  const struct in_addr *vpn_ipv4,
+		  const struct in6_addr *vpn_ipv6);
+int udco_set_peer(struct dco_context *dco, uint32_t peer_id,
+		  int keepalive_interval, int keepalive_timeout);
+int udco_del_peer(struct dco_context *dco, uint32_t peer_id);
+int udco_get_peer_stats(struct dco_context *dco, uint32_t peer_id);
+int udco_get_all_peer_stats(struct dco_context *dco);
+int udco_new_key(struct dco_context *dco, uint32_t peer_id, int key_id,
+		 dco_key_slot_t slot, dco_cipher_t cipher,
+		 const uint8_t *encrypt_key, size_t encrypt_key_len,
+		 const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
+		 size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail);
+int udco_swap_keys(struct dco_context *dco, uint32_t peer_id);
+int udco_del_key(struct dco_context *dco, uint32_t peer_id,
+		 dco_key_slot_t slot);
+int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
+	    size_t len, const struct sockaddr *src, socklen_t srclen);
 
 #endif /* DCO_PRIVATE_H */

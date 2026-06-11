@@ -107,6 +107,21 @@ struct dco_callbacks {
 /** Opaque library handle */
 typedef struct dco_context dco_context_t;
 
+/*
+ * Backend selection
+ * -----------------
+ * libdco normally drives the ovpn kernel module ("kernel" backend).  When
+ * the environment variable LIBDCO_BACKEND is set to "userspace", dco_new()
+ * instead activates the userspace data-plane backend ("udco"): a tun
+ * device named @ifname is created and the data channel (DATA_V2 AEAD
+ * encrypt/decrypt, replay protection, keepalive, inner-IP routing) runs in
+ * this process, wire-compatible with kernel DCO and stock OpenVPN.  Meant
+ * for platforms without the ovpn kernel module (e.g. Android).  The API is
+ * identical, with one extra obligation: the consumer owns its UDP sockets
+ * and must feed every received P_DATA datagram to dco_rx() — unlike the
+ * kernel, udco cannot intercept data packets below the socket.
+ */
+
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
@@ -160,6 +175,25 @@ int dco_get_fd(dco_context_t *dco);
  * @return  0 on success, negative errno on fatal error
  */
 int dco_process_events(dco_context_t *dco);
+
+/**
+ * dco_rx - hand an inbound data-channel datagram to the backend
+ *
+ * Userspace backend only (see "Backend selection" above): the consumer
+ * reads its UDP sockets and must pass every datagram whose opcode is
+ * P_DATA_V1/P_DATA_V2 (first byte >> 3 is 6 or 9) to this function for
+ * decryption and delivery to the tun device.  With the kernel backend
+ * data packets never surface on the socket and this call is a no-op.
+ *
+ * @socket_fd  the socket the datagram arrived on (disambiguates peers
+ *             that share an rx_id, mirroring the kernel's demux)
+ * @pkt/@len   the raw datagram
+ * @src/@srclen sender transport address
+ *
+ * @return  0 when consumed, negative errno when dropped
+ */
+int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
+	   const struct sockaddr *src, socklen_t srclen);
 
 /* ------------------------------------------------------------------ */
 /* Peer management                                                      */

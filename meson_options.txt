@@ -1,2 +1,5 @@
 option('examples', type : 'boolean', value : false,
   description : 'Build example programs')
+option('crypto', type : 'combo', choices : ['openssl', 'wolfssl'],
+  value : 'openssl',
+  description : 'Crypto backend for the userspace data plane (udco)')

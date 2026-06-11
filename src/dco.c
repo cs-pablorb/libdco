@@ -686,10 +686,37 @@ static void dco_context_free(struct dco_context *dco)
 	free(dco);
 }
 
+/* The userspace backend is selected by LIBDCO_BACKEND=userspace */
+static bool dco_backend_userspace(void)
+{
+	const char *env = getenv("LIBDCO_BACKEND");
+
+	return env && strcmp(env, "userspace") == 0;
+}
+
 dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
 		       const struct dco_callbacks *cbs, void *user_data)
 {
 	int ret;
+
+	if (dco_backend_userspace()) {
+		struct dco_context *dco = calloc(1, sizeof(*dco));
+
+		if (!dco)
+			return NULL;
+		strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
+		dco->mode = mode;
+		dco->user_data = user_data;
+		if (cbs)
+			dco->cbs = *cbs;
+		ret = udco_init(dco);
+		if (ret < 0) {
+			free(dco);
+			errno = -ret;
+			return NULL;
+		}
+		return dco;
+	}
 
 	ret = ovpn_iface_new(ifname, mode);
 	if (ret < 0) {
@@ -797,6 +824,11 @@ void dco_free(dco_context_t *dco)
 {
 	if (!dco)
 		return;
+	if (dco->udco) {
+		udco_free(dco);
+		free(dco);
+		return;
+	}
 	ovpn_iface_del(dco->ifindex);
 	dco_context_free(dco);
 }
@@ -807,6 +839,8 @@ void dco_free(dco_context_t *dco)
 
 int dco_get_fd(dco_context_t *dco)
 {
+	if (dco && dco->udco)
+		return udco_get_fd(dco);
 	if (!dco || !dco->nl_sock)
 		return -1;
 	return nl_socket_get_fd(dco->nl_sock);
@@ -875,6 +909,9 @@ static void dco_drain_pending(struct dco_context *dco)
 
 int dco_process_events(dco_context_t *dco)
 {
+	if (dco->udco)
+		return udco_process_events(dco);
+
 	int ret = dco_nl_recvmsgs(dco, __func__);
 
 	dco_drain_pending(dco);
@@ -890,6 +927,10 @@ int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
 		 const struct in6_addr *vpn_ipv6)
 {
+	if (dco->udco)
+		return udco_new_peer(dco, peer_id, tx_id, rx_id, socket_fd,
+				     remote, vpn_ipv4, vpn_ipv6);
+
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_NEW);
 
 	if (!msg)
@@ -975,6 +1016,10 @@ err:
 int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 		 int keepalive_timeout, int mss __attribute__((unused)))
 {
+	if (dco->udco)
+		return udco_set_peer(dco, peer_id, keepalive_interval,
+				     keepalive_timeout);
+
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_SET);
 
 	if (!msg)
@@ -1006,6 +1051,9 @@ err:
 
 int dco_del_peer(dco_context_t *dco, uint32_t peer_id)
 {
+	if (dco->udco)
+		return udco_del_peer(dco, peer_id);
+
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_DEL);
 
 	if (!msg)
@@ -1061,11 +1109,15 @@ err:
 
 int dco_get_peer_stats(dco_context_t *dco, uint32_t peer_id)
 {
+	if (dco->udco)
+		return udco_get_peer_stats(dco, peer_id);
 	return get_peer_stats_impl(dco, peer_id, false);
 }
 
 int dco_get_all_peer_stats(dco_context_t *dco)
 {
+	if (dco->udco)
+		return udco_get_all_peer_stats(dco);
 	return get_peer_stats_impl(dco, 0, true);
 }
 
@@ -1091,6 +1143,12 @@ int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
 		const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
 		size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail)
 {
+	if (dco->udco)
+		return udco_new_key(dco, peer_id, key_id, slot, cipher,
+				    encrypt_key, encrypt_key_len,
+				    encrypt_nonce_tail, decrypt_key,
+				    decrypt_key_len, decrypt_nonce_tail);
+
 	enum ovpn_cipher_alg alg = cipher_to_ovpn(cipher);
 
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_NEW);
@@ -1147,6 +1205,9 @@ err:
 
 int dco_swap_keys(dco_context_t *dco, uint32_t peer_id)
 {
+	if (dco->udco)
+		return udco_swap_keys(dco, peer_id);
+
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_SWAP);
 
 	if (!msg)
@@ -1169,6 +1230,9 @@ err:
 
 int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot)
 {
+	if (dco->udco)
+		return udco_del_key(dco, peer_id, slot);
+
 	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_DEL);
 
 	if (!msg)
@@ -1190,12 +1254,23 @@ err:
 	return -EMSGSIZE;
 }
 
+int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
+	   const struct sockaddr *src, socklen_t srclen)
+{
+	if (!dco->udco)
+		return 0; /* kernel backend: data packets never reach userspace */
+	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
+}
+
 /* ------------------------------------------------------------------ */
 /* Introspection                                                        */
 /* ------------------------------------------------------------------ */
 
 int dco_is_available(void)
 {
+	if (dco_backend_userspace())
+		return 1; /* no kernel module needed */
+
 	struct nl_sock *sock = nl_socket_alloc();
 
 	if (!sock)
@@ -1213,6 +1288,9 @@ int dco_is_available(void)
 
 const char *dco_get_version(void)
 {
+	if (dco_backend_userspace())
+		return "userspace";
+
 	static char buf[256];
 
 	struct stat sb;
