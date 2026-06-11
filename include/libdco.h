@@ -122,6 +122,48 @@ typedef struct dco_context dco_context_t;
  * kernel, udco cannot intercept data packets below the socket.
  */
 
+/**
+ * dco_userspace_set_tun_fd - run the userspace data plane over a given fd
+ *
+ * Userspace backend only.  By default udco creates its own tun device;
+ * call this (before dco_new()) to make the next userspace dco_new() use
+ * @fd as the tunnel device instead.  This is how an embedder supplies a
+ * tun fd whose creation it does not control — most importantly Android's
+ * VpnService.establish() (use detachFd() to transfer ownership).
+ *
+ * libdco takes ownership of @fd (closes it in dco_free()) and sets it
+ * non-blocking; the embedder remains responsible for the interface's
+ * addresses, routes and MTU (e.g. via VpnService.Builder), as udco only
+ * reads and writes packets.  Pass -1 to clear a previously-set fd.
+ *
+ * Process-global, mirroring the LIBDCO_BACKEND selection: one engine per
+ * process.  No effect on the kernel backend.
+ */
+void dco_userspace_set_tun_fd(int fd);
+
+/**
+ * dco_userspace_defer_tun - start the userspace backend without a tun fd
+ *
+ * Call before dco_new() when the tunnel fd does not exist yet: the engine
+ * comes up tun-less (decrypted packets are dropped, nothing is read for
+ * encryption) and the fd is supplied later via
+ * dco_userspace_attach_tun_fd().  This matches Android's VpnService flow,
+ * where the fd is only born from Builder.establish() once the pushed
+ * configuration is known — i.e. mid-handshake, long after dco_new().
+ */
+void dco_userspace_defer_tun(void);
+
+/**
+ * dco_userspace_attach_tun_fd - attach/replace the tun fd at runtime
+ *
+ * Attach @fd (made non-blocking, ownership transferred) to the running
+ * userspace engine, replacing and closing any previous tunnel fd.  If the
+ * engine is not up yet, behaves like dco_userspace_set_tun_fd().
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_userspace_attach_tun_fd(int fd);
+
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */

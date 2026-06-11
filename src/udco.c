@@ -510,6 +510,8 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 	if (dco->mode == DCO_MODE_MP && owner != p)
 		return -EXDEV; /* RPF drop */
 
+	if (u->tun_fd < 0)
+		return -ENODEV; /* no tun attached (yet) */
 	if (write(u->tun_fd, plain, plen) < 0)
 		return -errno;
 
@@ -751,6 +753,65 @@ int udco_del_key(struct dco_context *dco, uint32_t peer_id,
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Externally-supplied tun fd (e.g. Android VpnService.establish()).  When
+ * set, udco_init() runs the data plane over it instead of opening
+ * /dev/net/tun itself, and the embedder owns interface configuration
+ * (addresses/routes/MTU) — udco only reads and writes packets.  Set via
+ * dco_userspace_set_tun_fd() before dco_new(); consumed (reset to -1) by
+ * the next udco_init().  Process-global, like the LIBDCO_BACKEND backend
+ * selection: one tunnel engine per process — g_engine tracks the live
+ * instance so a tun fd can also be attached (or replaced) while the
+ * engine is running, which is how the Android flow works: the fd only
+ * exists after VpnService.establish(), i.e. mid-handshake, long after
+ * dco_new().
+ */
+static int g_pending_tun_fd = -1;
+static bool g_defer_tun;
+static struct dco_context *g_engine;
+
+void dco_userspace_set_tun_fd(int fd)
+{
+	g_pending_tun_fd = fd;
+}
+
+void dco_userspace_defer_tun(void)
+{
+	g_defer_tun = true;
+}
+
+int dco_userspace_attach_tun_fd(int fd)
+{
+	if (fd < 0)
+		return -EINVAL;
+
+	if (!g_engine) {
+		/* engine not up yet: queue for udco_init() */
+		g_pending_tun_fd = fd;
+		return 0;
+	}
+
+	struct udco *u = g_engine->udco;
+	int fl = fcntl(fd, F_GETFL, 0);
+
+	if (fl >= 0)
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+	if (u->tun_fd >= 0) {
+		epoll_ctl(u->epoll_fd, EPOLL_CTL_DEL, u->tun_fd, NULL);
+		close(u->tun_fd);
+	}
+	u->tun_fd = fd;
+
+	struct epoll_event ev = { .events = EPOLLIN, .data.fd = fd };
+
+	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+		u->tun_fd = -1;
+		return -errno;
+	}
+	return 0;
+}
+
 static int tun_open(const char *ifname)
 {
 	struct ifreq ifr;
@@ -789,11 +850,29 @@ int udco_init(struct dco_context *dco)
 	u->tun_fd = u->epoll_fd = u->timer_fd = -1;
 	dco->udco = u;
 
-	u->tun_fd = tun_open(dco->ifname);
-	if (u->tun_fd < 0) {
-		fprintf(stderr, "libdco: udco: cannot open tun %s: %s\n",
-			dco->ifname, strerror(-u->tun_fd));
-		goto err;
+	if (g_pending_tun_fd >= 0) {
+		/* Embedder-provided tun fd (Android VpnService et al.): take
+		 * ownership, leave interface config to the embedder, just
+		 * ensure non-blocking I/O for the read loop.
+		 */
+		u->tun_fd = g_pending_tun_fd;
+		g_pending_tun_fd = -1;
+		int fl = fcntl(u->tun_fd, F_GETFL, 0);
+
+		if (fl >= 0)
+			fcntl(u->tun_fd, F_SETFL, fl | O_NONBLOCK);
+	} else if (g_defer_tun) {
+		/* the embedder will dco_userspace_attach_tun_fd() later —
+		 * until then the engine runs without a tunnel device
+		 */
+	} else {
+		u->tun_fd = tun_open(dco->ifname);
+		if (u->tun_fd < 0) {
+			fprintf(stderr,
+				"libdco: udco: cannot open tun %s: %s\n",
+				dco->ifname, strerror(-u->tun_fd));
+			goto err;
+		}
 	}
 
 	u->timer_fd = timerfd_create(CLOCK_MONOTONIC,
@@ -815,13 +894,16 @@ int udco_init(struct dco_context *dco)
 
 	struct epoll_event ev = { .events = EPOLLIN };
 
-	ev.data.fd = u->tun_fd;
-	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->tun_fd, &ev) < 0)
-		goto err;
+	if (u->tun_fd >= 0) {
+		ev.data.fd = u->tun_fd;
+		if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->tun_fd, &ev) < 0)
+			goto err;
+	}
 	ev.data.fd = u->timer_fd;
 	if (epoll_ctl(u->epoll_fd, EPOLL_CTL_ADD, u->timer_fd, &ev) < 0)
 		goto err;
 
+	g_engine = dco;
 	return 0;
 
 err:
@@ -847,6 +929,8 @@ void udco_free(struct dco_context *dco)
 		close(u->timer_fd);
 	if (u->tun_fd >= 0)
 		close(u->tun_fd); /* the tun device vanishes with the fd */
+	if (g_engine == dco)
+		g_engine = NULL;
 	free(u);
 	dco->udco = NULL;
 }

@@ -5,8 +5,16 @@
 #include <net/if.h>
 #include <stdbool.h>
 
+/*
+ * LIBDCO_USERSPACE_ONLY builds the library without the kernel/netlink
+ * backend (no libnl, no linux/ovpn.h): only udco.c plus the
+ * dco_userspace_only.c API shim are compiled.  For platforms without the
+ * ovpn module or libnl — Android above all.
+ */
+#ifndef LIBDCO_USERSPACE_ONLY
 #include <netlink/netlink.h>
 #include <netlink/socket.h>
+#endif
 
 #include "libdco.h"
 
@@ -38,7 +46,9 @@
  * (OVPN_MODE_P2P, OVPN_MODE_MP) on kernels >= 6.16.  No local fallback is
  * needed because this library targets that kernel ABI.
  */
+#ifndef LIBDCO_USERSPACE_ONLY
 #include <linux/if_link.h>
+#endif
 
 /*
  * Pending async event.
@@ -66,6 +76,7 @@ struct dco_pending_event {
 #define DCO_PENDING_MAX 64
 
 struct dco_context {
+#ifndef LIBDCO_USERSPACE_ONLY
 	struct nl_sock *nl_sock;
 	struct nl_cb *nl_cb;
 
@@ -74,8 +85,6 @@ struct dco_context {
 	int ctrlid; /* nlctrl family id            */
 
 	unsigned int ifindex;
-	dco_mode_t mode;
-	char ifname[IFNAMSIZ];
 
 	int status; /* drives synchronous cmd completion: 1 = pending   */
 	bool locked; /* re-entrancy guard: set while inside nl_recvmsgs() */
@@ -85,6 +94,10 @@ struct dco_context {
 	struct dco_pending_event pending[DCO_PENDING_MAX];
 	unsigned int pending_head; /* index of the next event to dispatch */
 	unsigned int pending_count; /* number of queued events             */
+#endif /* !LIBDCO_USERSPACE_ONLY */
+
+	dco_mode_t mode;
+	char ifname[IFNAMSIZ];
 
 	struct dco_callbacks cbs;
 	void *user_data;
@@ -100,10 +113,12 @@ struct dco_context {
 /* Shared internal helpers (implemented in dco.c)                       */
 /* ------------------------------------------------------------------ */
 
+#ifndef LIBDCO_USERSPACE_ONLY
 struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd);
 int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 		    const char *prefix);
 int dco_nl_recvmsgs(struct dco_context *dco, const char *prefix);
+#endif
 
 /* ------------------------------------------------------------------ */
 /* Userspace data-plane backend (implemented in udco.c)                 */
