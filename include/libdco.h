@@ -293,6 +293,28 @@ int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 int dco_del_peer(dco_context_t *dco, uint32_t peer_id);
 
 /**
+ * dco_route_add - map a destination prefix to the peer that serves it
+ *
+ * Adds an entry to the data plane's inner-IP routing table: traffic to
+ * @dst4/@dst6 (a /@prefixlen prefix) is forwarded to @peer_id.  This is
+ * how networks behind a peer — a pushed subnet, the default route under
+ * redirect-gateway, a network behind a mesh peer — are reached, in mesh
+ * and multi-server setups as well as a single client.  Exactly one of
+ * @dst4 / @dst6 must be non-NULL.  A peer's own VPN address is an implicit
+ * host route and need not be added.  Entries are removed automatically
+ * when their peer is deleted.
+ *
+ * Userspace backend only: the kernel backend resolves routes through the
+ * system routing table (install the route with the peer's VPN address as
+ * next-hop), so this call is a no-op there and returns 0.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen);
+
+/**
  * dco_get_peer_stats - request traffic statistics for one peer
  *
  * Synchronous: blocks until the kernel reply is received, then invokes

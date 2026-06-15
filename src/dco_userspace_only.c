@@ -66,6 +66,19 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
 }
 
+int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen)
+{
+	if (dst4)
+		return udco_route_add(dco, peer_id, AF_INET,
+				      (const uint8_t *)dst4, prefixlen);
+	if (dst6)
+		return udco_route_add(dco, peer_id, AF_INET6,
+				      (const uint8_t *)dst6, prefixlen);
+	return -EINVAL;
+}
+
 int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,

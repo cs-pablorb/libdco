@@ -1262,6 +1262,21 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
 }
 
+int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen)
+{
+	if (!dco->udco)
+		return 0; /* kernel backend: routing is in the system FIB */
+	if (dst4)
+		return udco_route_add(dco, peer_id, AF_INET,
+				      (const uint8_t *)dst4, prefixlen);
+	if (dst6)
+		return udco_route_add(dco, peer_id, AF_INET6,
+				      (const uint8_t *)dst6, prefixlen);
+	return -EINVAL;
+}
+
 /* ------------------------------------------------------------------ */
 /* Introspection                                                        */
 /* ------------------------------------------------------------------ */

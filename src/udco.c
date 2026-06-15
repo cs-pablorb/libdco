@@ -125,11 +125,31 @@ struct udco_peer {
 	struct dco_peer_stats stats;
 };
 
+/*
+ * Inner-IP routing table: maps a destination prefix to the peer that
+ * serves it (its next-hop is that peer's VPN address).  This is the
+ * userspace equivalent of what the kernel ovpn path derives from the
+ * system FIB — a destination behind a peer (a pushed subnet, the default
+ * route under redirect-gateway, a network behind a mesh peer) is resolved
+ * by longest-prefix match to the serving peer.  Each peer's own VPN
+ * address is an implicit host route and need not be added here.
+ */
+#define UDCO_MAX_ROUTES 256
+
+struct udco_route {
+	bool used;
+	uint8_t family; /* AF_INET / AF_INET6 */
+	uint8_t addr[16]; /* network, masked to prefixlen */
+	uint8_t prefixlen;
+	uint32_t peer_id; /* serving peer */
+};
+
 struct udco {
 	int tun_fd;
 	int epoll_fd;
 	int timer_fd;
 	struct udco_peer peers[UDCO_MAX_PEERS];
+	struct udco_route routes[UDCO_MAX_ROUTES];
 };
 
 /* ------------------------------------------------------------------ */
@@ -155,31 +175,6 @@ static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
 		if (u->peers[i].used && u->peers[i].peer_id == peer_id)
 			return &u->peers[i];
-	return NULL;
-}
-
-/* Inner-IP routing/RPF: find the peer owning a VPN address */
-static struct udco_peer *peer_by_vpn4(struct udco *u, const uint8_t *addr)
-{
-	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *p = &u->peers[i];
-
-		if (p->used && p->has_vpn4 &&
-		    memcmp(&p->vpn4, addr, 4) == 0)
-			return p;
-	}
-	return NULL;
-}
-
-static struct udco_peer *peer_by_vpn6(struct udco *u, const uint8_t *addr)
-{
-	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *p = &u->peers[i];
-
-		if (p->used && p->has_vpn6 &&
-		    memcmp(&p->vpn6, addr, 16) == 0)
-			return p;
-	}
 	return NULL;
 }
 
@@ -210,6 +205,78 @@ static struct udco_peer *sole_peer(struct udco *u)
 		only = &u->peers[i];
 	}
 	return only;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inner-IP routing table                                               */
+/* ------------------------------------------------------------------ */
+
+/* Is @addr inside the @plen-bit prefix @net? (both @alen bytes long) */
+static bool addr_in_prefix(const uint8_t *addr, const uint8_t *net, int plen,
+			   int alen)
+{
+	int full = plen / 8;
+	int rem = plen % 8;
+
+	if (full > alen)
+		return false;
+	if (memcmp(addr, net, full) != 0)
+		return false;
+	if (rem) {
+		uint8_t mask = (uint8_t)(0xFF << (8 - rem));
+
+		if ((addr[full] & mask) != (net[full] & mask))
+			return false;
+	}
+	return true;
+}
+
+/* Resolve @addr to the serving peer by longest-prefix match over the
+ * routing table plus each peer's implicit VPN-address host route. */
+static struct udco_peer *lookup_peer(struct udco *u, int family,
+				     const uint8_t *addr)
+{
+	int alen = family == AF_INET ? 4 : 16;
+	int best = -1;
+	struct udco_peer *bp = NULL;
+
+	/* implicit host route: a peer's own VPN address (most specific) */
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		struct udco_peer *p = &u->peers[i];
+
+		if (!p->used)
+			continue;
+		if (family == AF_INET && p->has_vpn4 &&
+		    memcmp(addr, &p->vpn4, 4) == 0)
+			return p; /* /32, cannot be beaten */
+		if (family == AF_INET6 && p->has_vpn6 &&
+		    memcmp(addr, &p->vpn6, 16) == 0)
+			return p; /* /128 */
+	}
+
+	for (int i = 0; i < UDCO_MAX_ROUTES; i++) {
+		struct udco_route *r = &u->routes[i];
+
+		if (!r->used || r->family != family)
+			continue;
+		if ((int)r->prefixlen > best &&
+		    addr_in_prefix(addr, r->addr, r->prefixlen, alen)) {
+			struct udco_peer *p = peer_by_id(u, r->peer_id);
+
+			if (p) {
+				best = r->prefixlen;
+				bp = p;
+			}
+		}
+	}
+	return bp;
+}
+
+static void purge_routes(struct udco *u, uint32_t peer_id)
+{
+	for (int i = 0; i < UDCO_MAX_ROUTES; i++)
+		if (u->routes[i].used && u->routes[i].peer_id == peer_id)
+			u->routes[i].used = false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -415,19 +482,19 @@ static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
 	if (len < 1)
 		return;
 
-	/* Route on the inner destination: a directly-registered peer VPN
-	 * address goes to that peer (mesh).  Anything else — a pushed
-	 * subnet, the internet under redirect-gateway, another client behind
-	 * the server — is forwarded to the sole upstream peer, which is the
-	 * router for a client/pull tunnel.  With several peers and no match
-	 * there is no default route, so the packet is dropped.
+	/* Route on the inner destination via the routing table (a peer's own
+	 * VPN address, a pushed subnet, a network behind a mesh peer, or the
+	 * default route under redirect-gateway).  As a last resort, when no
+	 * route matches and there is a single upstream peer (client/pull), it
+	 * is the implicit router; with several peers and no match there is no
+	 * default, so the packet is dropped.
 	 */
 	uint8_t ver = pkt[0] >> 4;
 
 	if (ver == 4 && len >= 20)
-		p = peer_by_vpn4(u, pkt + 16);
+		p = lookup_peer(u, AF_INET, pkt + 16);
 	else if (ver == 6 && len >= 40)
-		p = peer_by_vpn6(u, pkt + 24);
+		p = lookup_peer(u, AF_INET6, pkt + 24);
 	if (!p)
 		p = sole_peer(u);
 	if (!p)
@@ -542,16 +609,16 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 	struct udco_peer *owner = NULL;
 
 	if (ver == 4 && plen >= 20)
-		owner = peer_by_vpn4(u, plain + 12);
+		owner = lookup_peer(u, AF_INET, plain + 12);
 	else if (ver == 6 && plen >= 40)
-		owner = peer_by_vpn6(u, plain + 8);
+		owner = lookup_peer(u, AF_INET6, plain + 8);
 	else
 		return -EPROTONOSUPPORT;
 	if (dco->mode == DCO_MODE_MP) {
 		if (owner && owner != p)
-			return -EXDEV; /* source belongs to another peer */
+			return -EXDEV; /* source served by a different peer */
 		if (!owner && peer_count(u) > 1)
-			return -EXDEV; /* mesh: unknown source */
+			return -EXDEV; /* mesh: unroutable source */
 	}
 
 	if (u->tun_fd < 0)
@@ -589,6 +656,7 @@ static void udco_timer_tick(struct dco_context *dco)
 			key_clear(&p->keys[0]);
 			key_clear(&p->keys[1]);
 			memset(p, 0, sizeof(*p));
+			purge_routes(u, peer_id);
 			if (dco->cbs.peer_del)
 				dco->cbs.peer_del(peer_id,
 						  DCO_DEL_PEER_REASON_EXPIRED,
@@ -719,6 +787,56 @@ int udco_del_peer(struct dco_context *dco, uint32_t peer_id)
 	key_clear(&p->keys[0]);
 	key_clear(&p->keys[1]);
 	memset(p, 0, sizeof(*p));
+	purge_routes(dco->udco, peer_id);
+	return 0;
+}
+
+int udco_route_add(struct dco_context *dco, uint32_t peer_id, int family,
+		   const uint8_t *addr, int prefixlen)
+{
+	struct udco *u = dco->udco;
+	int alen = family == AF_INET ? 4 : 16;
+	uint8_t net[16] = { 0 };
+	int free_slot = -1;
+
+	if (!peer_by_id(u, peer_id))
+		return -ENOENT;
+	if ((family != AF_INET && family != AF_INET6) || prefixlen < 0 ||
+	    prefixlen > alen * 8)
+		return -EINVAL;
+
+	/* store the address masked to the prefix */
+	memcpy(net, addr, alen);
+	int full = prefixlen / 8, rem = prefixlen % 8;
+
+	if (rem)
+		net[full++] &= (uint8_t)(0xFF << (8 - rem));
+	for (int i = full; i < alen; i++)
+		net[i] = 0;
+
+	/* replace an existing identical prefix, else take a free slot */
+	for (int i = 0; i < UDCO_MAX_ROUTES; i++) {
+		struct udco_route *r = &u->routes[i];
+
+		if (r->used && r->family == family &&
+		    r->prefixlen == prefixlen &&
+		    memcmp(r->addr, net, alen) == 0) {
+			r->peer_id = peer_id;
+			return 0;
+		}
+		if (!r->used && free_slot < 0)
+			free_slot = i;
+	}
+	if (free_slot < 0)
+		return -ENOSPC;
+
+	struct udco_route *r = &u->routes[free_slot];
+
+	r->used = true;
+	r->family = (uint8_t)family;
+	memcpy(r->addr, net, alen);
+	r->prefixlen = (uint8_t)prefixlen;
+	r->peer_id = peer_id;
 	return 0;
 }
 
