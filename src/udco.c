@@ -183,6 +183,35 @@ static struct udco_peer *peer_by_vpn6(struct udco *u, const uint8_t *addr)
 	return NULL;
 }
 
+static int peer_count(struct udco *u)
+{
+	int n = 0;
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++)
+		if (u->peers[i].used)
+			n++;
+	return n;
+}
+
+/* The lone peer, or NULL if there is not exactly one.  A client/pull
+ * tunnel has a single upstream peer that routes every destination beyond
+ * the directly-registered VPN addresses (pushed subnets, redirect-gateway
+ * traffic, other clients behind the server); a multi-peer mesh has no such
+ * default router. */
+static struct udco_peer *sole_peer(struct udco *u)
+{
+	struct udco_peer *only = NULL;
+
+	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
+		if (!u->peers[i].used)
+			continue;
+		if (only)
+			return NULL; /* more than one */
+		only = &u->peers[i];
+	}
+	return only;
+}
+
 /* ------------------------------------------------------------------ */
 /* Key slots                                                            */
 /* ------------------------------------------------------------------ */
@@ -386,8 +415,12 @@ static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
 	if (len < 1)
 		return;
 
-	/* Route on the inner destination address, like the kernel's MP
-	 * mode: dst must be a registered peer VPN address.
+	/* Route on the inner destination: a directly-registered peer VPN
+	 * address goes to that peer (mesh).  Anything else — a pushed
+	 * subnet, the internet under redirect-gateway, another client behind
+	 * the server — is forwarded to the sole upstream peer, which is the
+	 * router for a client/pull tunnel.  With several peers and no match
+	 * there is no default route, so the packet is dropped.
 	 */
 	uint8_t ver = pkt[0] >> 4;
 
@@ -395,6 +428,8 @@ static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
 		p = peer_by_vpn4(u, pkt + 16);
 	else if (ver == 6 && len >= 40)
 		p = peer_by_vpn6(u, pkt + 24);
+	if (!p)
+		p = sole_peer(u);
 	if (!p)
 		return; /* no route to a peer: drop */
 
@@ -495,8 +530,13 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 	if (plen < 1)
 		return -EINVAL;
 
-	/* Reverse-path check, as in the kernel's MP mode: the inner source
-	 * must be the VPN address registered for THIS peer.
+	/* Reverse-path check.  In a multi-peer mesh the inner source must
+	 * belong to the peer it arrived on (anti-spoof): reject a source
+	 * claimed by a different peer, and — with more than one peer —
+	 * reject an unknown source too.  A single upstream peer (client/
+	 * pull) is the router for every source (pushed subnets, the internet
+	 * under redirect-gateway), so any source that is not another peer's
+	 * address is legitimately forwarded by it and is accepted.
 	 */
 	uint8_t ver = plain[0] >> 4;
 	struct udco_peer *owner = NULL;
@@ -507,8 +547,12 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 		owner = peer_by_vpn6(u, plain + 8);
 	else
 		return -EPROTONOSUPPORT;
-	if (dco->mode == DCO_MODE_MP && owner != p)
-		return -EXDEV; /* RPF drop */
+	if (dco->mode == DCO_MODE_MP) {
+		if (owner && owner != p)
+			return -EXDEV; /* source belongs to another peer */
+		if (!owner && peer_count(u) > 1)
+			return -EXDEV; /* mesh: unknown source */
+	}
 
 	if (u->tun_fd < 0)
 		return -ENODEV; /* no tun attached (yet) */
