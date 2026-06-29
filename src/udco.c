@@ -27,7 +27,8 @@
  * where the data plane must run in userspace over the fd provided by
  * VpnService (tun-fd injection lands with the Android port).
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #define _GNU_SOURCE

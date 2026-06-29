@@ -7,7 +7,8 @@
  * backend, no LIBDCO_BACKEND env check involved.  Compile this file plus
  * udco.c with -DLIBDCO_USERSPACE_ONLY; do NOT compile dco.c.
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 
 #ifndef LIBDCO_USERSPACE_ONLY

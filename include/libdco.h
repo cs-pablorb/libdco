@@ -2,7 +2,8 @@
 /*
  * libdco — userspace driver for the Linux ovpn kernel module
  *
- * Copyright (C) 2026 Antonio Quartulli <antonio@clavenza.it>
+ * Copyright (C) 2026 Clavenza Srl
+ * Author: Antonio Quartulli <antonio@clavenza.it>
  */
 #ifndef LIBDCO_H
 #define LIBDCO_H
