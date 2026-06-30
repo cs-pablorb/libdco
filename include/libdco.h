@@ -103,6 +103,23 @@ struct dco_callbacks {
 	 */
 	void (*peer_stats)(uint32_t peer_id, const struct dco_peer_stats *stats,
 			   void *user_data);
+
+	/**
+	 * Userspace backend, TCP peers only: hand one fully-built data
+	 * packet back to the consumer to transmit.  Called from within
+	 * dco_process_events() in place of the UDP sendto().  Over TCP the
+	 * control and data packets share one byte stream owned by the
+	 * consumer, so udco must not write the socket itself: the consumer
+	 * prepends the 2-byte big-endian length prefix and enqueues @buf on
+	 * that peer's ordered send buffer.  @buf is the bare data packet
+	 * (the length prefix is NOT included).  Never fires for UDP peers
+	 * or on the kernel backend.  A TCP peer cannot be created (see
+	 * dco_new_peer()) unless this callback is set.
+	 *
+	 * @return  0 when enqueued, negative errno to drop the packet.
+	 */
+	int (*data_tx)(uint32_t peer_id, const void *buf, size_t len,
+		       void *user_data);
 };
 
 /** Opaque library handle */
@@ -121,6 +138,14 @@ typedef struct dco_context dco_context_t;
  * identical, with one extra obligation: the consumer owns its UDP sockets
  * and must feed every received P_DATA datagram to dco_rx() — unlike the
  * kernel, udco cannot intercept data packets below the socket.
+ *
+ * For a TCP peer (the socket is a connected SOCK_STREAM) the consumer
+ * additionally owns the byte-stream framing: it deframes the 2-byte
+ * big-endian length prefix on the wire, feeds each complete P_DATA packet
+ * to dco_rx(), and supplies the data_tx callback so udco can hand data
+ * packets back for the consumer to length-prefix and enqueue on the shared
+ * control+data stream.  The transport (UDP vs TCP) is inferred from the
+ * socket type, so dco_new_peer() takes no extra argument.
  */
 
 /**
@@ -230,7 +255,9 @@ int dco_process_events(dco_context_t *dco);
  *
  * @socket_fd  the socket the datagram arrived on (disambiguates peers
  *             that share an rx_id, mirroring the kernel's demux)
- * @pkt/@len   the raw datagram
+ * @pkt/@len   the raw datagram.  Over TCP the consumer strips the 2-byte
+ *             length prefix first and passes exactly one P_DATA packet
+ *             per call (the one-packet-per-call contract is unchanged).
  * @src/@srclen sender transport address
  *
  * @return  0 when consumed, negative errno when dropped
@@ -262,9 +289,12 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
  *             This is how several remote servers that independently
  *             chose (and stamp) the same peer-id can coexist on one
  *             MP interface.  Range 0..16777215 (24-bit).
- * @socket_fd  the UDP or TCP socket file descriptor for this peer
+ * @socket_fd  the UDP or TCP socket file descriptor for this peer.  The
+ *             transport is inferred from its type (SOCK_STREAM = TCP); a
+ *             connected TCP socket needs no remote address.
  * @local      local endpoint address (may be NULL for TCP)
- * @remote     remote endpoint address (may be NULL for TCP)
+ * @remote     remote endpoint address (NULL for TCP; the kernel rejects a
+ *             remote address on a TCP socket, and udco does not need one)
  * @vpn_ipv4   peer's inner VPN IPv4 address (may be NULL)
  * @vpn_ipv6   peer's inner VPN IPv6 address (may be NULL)
  *

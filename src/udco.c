@@ -110,6 +110,7 @@ struct udco_peer {
 	uint32_t tx_id; /* stamped on TX */
 	uint32_t rx_id; /* matched on RX (per socket) */
 	int sockfd;
+	bool is_tcp; /* TCP stream peer: TX via cbs.data_tx, not sendto() */
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 
@@ -458,15 +459,28 @@ static int udco_peer_tx(struct dco_context *dco, struct udco_peer *p,
 				tag) != 1)
 		return -EIO;
 
-	ssize_t n = sendto(p->sockfd, out, UDCO_HDR_SIZE + plen, 0,
-			   (const struct sockaddr *)&p->remote, p->remote_len);
+	size_t outlen = UDCO_HDR_SIZE + plen;
 
-	if (n < 0)
-		return -errno;
+	if (p->is_tcp) {
+		/* The consumer owns the TCP socket and its framing: it
+		 * prepends the 2-byte length and enqueues on the shared
+		 * (control + data) send stream.  udco never writes the fd.
+		 */
+		if (dco->cbs.data_tx(p->peer_id, out, outlen,
+				     dco->user_data) < 0)
+			return -ENOBUFS;
+	} else {
+		ssize_t n = sendto(p->sockfd, out, outlen, 0,
+				   (const struct sockaddr *)&p->remote,
+				   p->remote_len);
+
+		if (n < 0)
+			return -errno;
+	}
 
 	p->last_tx = time(NULL);
 	p->stats.link_tx_packets++;
-	p->stats.link_tx_bytes += (uint64_t)n;
+	p->stats.link_tx_bytes += (uint64_t)outlen;
 	return 0;
 }
 
@@ -740,7 +754,21 @@ int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	}
 	if (!p)
 		return -ENOSPC;
-	if (!remote)
+
+	/* Infer the transport from the socket type, as the kernel does.  A
+	 * TCP peer is sent via the data_tx callback (the consumer owns the
+	 * stream + framing) and needs no remote address; a UDP peer is sent
+	 * with sendto() and must have one.
+	 */
+	int sotype = 0;
+	socklen_t stlen = sizeof(sotype);
+	bool is_tcp = getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &sotype,
+				 &stlen) == 0 &&
+		      sotype == SOCK_STREAM;
+
+	if (is_tcp && !dco->cbs.data_tx)
+		return -EINVAL; /* TCP peer with no way to send */
+	if (!is_tcp && !remote)
 		return -EINVAL;
 
 	memset(p, 0, sizeof(*p));
@@ -748,10 +776,13 @@ int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	p->tx_id = tx_id & 0xFFFFFF;
 	p->rx_id = rx_id & 0xFFFFFF;
 	p->sockfd = socket_fd;
-	p->remote_len = remote->sa_family == AF_INET6 ?
-				sizeof(struct sockaddr_in6) :
-				sizeof(struct sockaddr_in);
-	memcpy(&p->remote, remote, p->remote_len);
+	p->is_tcp = is_tcp;
+	if (remote) {
+		p->remote_len = remote->sa_family == AF_INET6 ?
+					sizeof(struct sockaddr_in6) :
+					sizeof(struct sockaddr_in);
+		memcpy(&p->remote, remote, p->remote_len);
+	}
 	if (vpn_ipv4) {
 		p->vpn4 = *vpn_ipv4;
 		p->has_vpn4 = true;
