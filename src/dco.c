@@ -1278,6 +1278,14 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
 	return -EINVAL;
 }
 
+int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+		      const void *local, const void *peer)
+{
+	if (!dco->udco)
+		return 0; /* kernel backend: use per-route src hints instead */
+	return udco_peer_set_snat(dco, peer_id, family, local, peer);
+}
+
 /* ------------------------------------------------------------------ */
 /* Introspection                                                        */
 /* ------------------------------------------------------------------ */

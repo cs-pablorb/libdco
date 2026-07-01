@@ -80,6 +80,12 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
 	return -EINVAL;
 }
 
+int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+		      const void *local, const void *peer)
+{
+	return udco_peer_set_snat(dco, peer_id, family, local, peer);
+}
+
 int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,

@@ -118,6 +118,20 @@ struct udco_peer {
 	struct in_addr vpn4;
 	struct in6_addr vpn6;
 
+	/*
+	 * Static per-peer source-NAT for embedders whose tun carries a single
+	 * address (Android's VpnService cannot set a per-route source, so the
+	 * OS sources every off-subnet packet from the one tun address).  When
+	 * set, TX rewrites the inner source snat*_local -> snat*_peer so the
+	 * wire carries this server's own assigned address, and RX rewrites the
+	 * inner destination back snat*_peer -> snat*_local.  Off (the daemon
+	 * uses per-route src hints instead) unless dco_peer_set_snat() is
+	 * called.
+	 */
+	bool snat4, snat6;
+	struct in_addr snat4_local, snat4_peer;
+	struct in6_addr snat6_local, snat6_peer;
+
 	struct udco_key keys[2]; /* [DCO_KEY_SLOT_PRIMARY/SECONDARY] */
 
 	int keepalive_interval; /* seconds, 0 = off */
@@ -170,6 +184,17 @@ static uint32_t get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | p[3];
+}
+
+static uint16_t get_be16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static void put_be16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
 }
 
 static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
@@ -485,11 +510,107 @@ static int udco_peer_tx(struct dco_context *dco, struct udco_peer *p,
 }
 
 /* ------------------------------------------------------------------ */
+/* Static source-NAT (single-address embedder tun, see struct udco_peer)*/
+/* ------------------------------------------------------------------ */
+
+/* Incremental ones-complement checksum fix (RFC 1624) for replacing an
+ * @alen-byte address: rewrite the 16-bit checksum at @csum given the old and
+ * new address bytes. */
+static void csum_replace_addr(uint8_t *csum, const uint8_t *old,
+			      const uint8_t *neu, int alen)
+{
+	uint32_t sum = (uint16_t)~get_be16(csum);
+
+	for (int i = 0; i < alen; i += 2) {
+		sum += (uint16_t)~get_be16(old + i);
+		sum += get_be16(neu + i);
+	}
+	while (sum >> 16)
+		sum = (sum & 0xFFFF) + (sum >> 16);
+	put_be16(csum, (uint16_t)~sum);
+}
+
+/* Rewrite the @alen-byte L3 address at @off to @neu, fixing the IPv4 header
+ * checksum and the transport checksum (the pseudo-header carries the
+ * addresses).  Best-effort: only a directly-addressed (no IPv6 extension
+ * header) TCP/UDP/ICMPv6 checksum is corrected — anything else still gets a
+ * valid IP header, the guarantee a 1:1 static NAT can make. */
+static void nat_rewrite(uint8_t *pkt, size_t len, bool v6, int off,
+			const uint8_t *neu)
+{
+	int alen = v6 ? 16 : 4;
+	uint8_t old[16];
+	int l4off, proto;
+
+	memcpy(old, pkt + off, (size_t)alen);
+	if (memcmp(old, neu, (size_t)alen) == 0)
+		return;
+
+	if (!v6) {
+		int ihl = (pkt[0] & 0x0F) * 4;
+
+		if (ihl < 20 || (size_t)ihl > len)
+			return;
+		csum_replace_addr(pkt + 10, old, neu, 4); /* IP header csum */
+		proto = pkt[9];
+		l4off = ihl;
+	} else {
+		proto = pkt[6];
+		l4off = 40;
+	}
+
+	memcpy(pkt + off, neu, (size_t)alen); /* the address itself */
+
+	uint8_t *l4 = pkt + l4off;
+	size_t l4len = len - (size_t)l4off;
+
+	if (proto == 6 && l4len >= 18) { /* TCP */
+		csum_replace_addr(l4 + 16, old, neu, alen);
+	} else if (proto == 17 && l4len >= 8) { /* UDP */
+		if (v6 || get_be16(l4 + 6) != 0) { /* 0 = v4 "no checksum" */
+			csum_replace_addr(l4 + 6, old, neu, alen);
+			if (get_be16(l4 + 6) == 0)
+				put_be16(l4 + 6, 0xFFFF);
+		}
+	} else if (v6 && proto == 58 && l4len >= 4) { /* ICMPv6 */
+		csum_replace_addr(l4 + 2, old, neu, alen);
+	}
+	/* ICMPv4 (proto 1) has no pseudo-header, so the address change is free */
+}
+
+/* tun->wire: rewrite the inner source from the embedder's single tun address
+ * to this peer's own assigned address. */
+static void snat_tx(struct udco_peer *p, uint8_t *pkt, size_t len)
+{
+	uint8_t ver = pkt[0] >> 4;
+
+	if (p->snat4 && ver == 4 && len >= 20 &&
+	    memcmp(pkt + 12, &p->snat4_local, 4) == 0)
+		nat_rewrite(pkt, len, false, 12, (const uint8_t *)&p->snat4_peer);
+	else if (p->snat6 && ver == 6 && len >= 40 &&
+		 memcmp(pkt + 8, &p->snat6_local, 16) == 0)
+		nat_rewrite(pkt, len, true, 8, (const uint8_t *)&p->snat6_peer);
+}
+
+/* wire->tun: rewrite the inner destination from this peer's assigned address
+ * back to the embedder's single tun address. */
+static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
+{
+	uint8_t ver = pkt[0] >> 4;
+
+	if (p->snat4 && ver == 4 && len >= 20 &&
+	    memcmp(pkt + 16, &p->snat4_peer, 4) == 0)
+		nat_rewrite(pkt, len, false, 16, (const uint8_t *)&p->snat4_local);
+	else if (p->snat6 && ver == 6 && len >= 40 &&
+		 memcmp(pkt + 24, &p->snat6_peer, 16) == 0)
+		nat_rewrite(pkt, len, true, 24, (const uint8_t *)&p->snat6_local);
+}
+
+/* ------------------------------------------------------------------ */
 /* Tun-side TX: route by inner destination, encrypt, send               */
 /* ------------------------------------------------------------------ */
 
-static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
-			size_t len)
+static void udco_tun_tx(struct dco_context *dco, uint8_t *pkt, size_t len)
 {
 	struct udco *u = dco->udco;
 	struct udco_peer *p = NULL;
@@ -514,6 +635,8 @@ static void udco_tun_tx(struct dco_context *dco, const uint8_t *pkt,
 		p = sole_peer(u);
 	if (!p)
 		return; /* no route to a peer: drop */
+
+	snat_tx(p, pkt, len);
 
 	if (udco_peer_tx(dco, p, pkt, len) == 0) {
 		p->stats.vpn_tx_packets++;
@@ -638,6 +761,9 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 
 	if (u->tun_fd < 0)
 		return -ENODEV; /* no tun attached (yet) */
+
+	snat_rx(p, plain, plen);
+
 	if (write(u->tun_fd, plain, plen) < 0)
 		return -errno;
 
@@ -869,6 +995,36 @@ int udco_route_add(struct dco_context *dco, uint32_t peer_id, int family,
 	memcpy(r->addr, net, alen);
 	r->prefixlen = (uint8_t)prefixlen;
 	r->peer_id = peer_id;
+	return 0;
+}
+
+int udco_peer_set_snat(struct dco_context *dco, uint32_t peer_id, int family,
+		       const uint8_t *local, const uint8_t *peer)
+{
+	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+
+	if (!p)
+		return -ENOENT;
+
+	if (family == AF_INET) {
+		if (!local || !peer) {
+			p->snat4 = false;
+			return 0;
+		}
+		memcpy(&p->snat4_local, local, 4);
+		memcpy(&p->snat4_peer, peer, 4);
+		p->snat4 = memcmp(local, peer, 4) != 0;
+	} else if (family == AF_INET6) {
+		if (!local || !peer) {
+			p->snat6 = false;
+			return 0;
+		}
+		memcpy(&p->snat6_local, local, 16);
+		memcpy(&p->snat6_peer, peer, 16);
+		p->snat6 = memcmp(local, peer, 16) != 0;
+	} else {
+		return -EINVAL;
+	}
 	return 0;
 }
 

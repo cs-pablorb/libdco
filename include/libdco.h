@@ -346,6 +346,31 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
 		  int prefixlen);
 
 /**
+ * dco_peer_set_snat - static per-peer source-NAT for a single-address tun
+ *
+ * For embedders whose device carries a single VPN address (Android's
+ * VpnService cannot attach a per-route source address, so the OS sources
+ * every off-subnet packet from the one tun address), this makes the wire
+ * still carry each server's own assigned address: on TX the inner source
+ * @local is rewritten to @peer, and on RX the inner destination @peer is
+ * rewritten back to @local (IP/TCP/UDP/ICMPv6 checksums fixed).  Set it on
+ * every peer whose assigned address differs from the tun's single address;
+ * the peer that owns that address needs no mapping.
+ *
+ * Exactly one family: pass @local and @peer as a struct in_addr (@family
+ * AF_INET) or in6_addr (AF_INET6).  Passing NULL for either clears the
+ * mapping for that family.  A mapping where @local == @peer is a no-op.
+ *
+ * Userspace backend only: the kernel backend has the system routing table
+ * (install per-route src hints instead), so this is a no-op there and
+ * returns 0.
+ *
+ * @return  0 on success, negative errno on failure
+ */
+int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+		      const void *local, const void *peer);
+
+/**
  * dco_get_peer_stats - request traffic statistics for one peer
  *
  * Synchronous: blocks until the kernel reply is received, then invokes

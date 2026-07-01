@@ -149,5 +149,7 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 	    size_t len, const struct sockaddr *src, socklen_t srclen);
 int udco_route_add(struct dco_context *dco, uint32_t peer_id, int family,
 		   const uint8_t *addr, int prefixlen);
+int udco_peer_set_snat(struct dco_context *dco, uint32_t peer_id, int family,
+		       const uint8_t *local, const uint8_t *peer);
 
 #endif /* DCO_PRIVATE_H */
