@@ -19,9 +19,9 @@
  *
  * Unlike the kernel, udco cannot intercept data packets below the owner's
  * UDP sockets: the API consumer keeps reading its sockets and feeds any
- * P_DATA_* datagram in via dco_rx().  The tun-side TX path and the timers
- * run from dco_process_events() (epoll fd: tun + 1s timerfd), so all
- * callbacks fire from within dco_process_events(), as the API promises.
+ * P_DATA_* datagram in via ldco_rx().  The tun-side TX path and the timers
+ * run from ldco_process_events() (epoll fd: tun + 1s timerfd), so all
+ * callbacks fire from within ldco_process_events(), as the API promises.
  *
  * Intended for platforms without the ovpn module — most notably Android,
  * where the data plane must run in userspace over the fd provided by
@@ -51,7 +51,7 @@
 
 #include <openssl/evp.h>
 
-#include "dco_private.h"
+#include "ldco_private.h"
 
 #define UDCO_MAX_PEERS 32
 
@@ -93,8 +93,8 @@ struct udco_key {
 	uint8_t key_id;
 	EVP_CIPHER_CTX *enc;
 	EVP_CIPHER_CTX *dec;
-	uint8_t enc_tail[DCO_NONCE_TAIL_SIZE];
-	uint8_t dec_tail[DCO_NONCE_TAIL_SIZE];
+	uint8_t enc_tail[LDCO_NONCE_TAIL_SIZE];
+	uint8_t dec_tail[LDCO_NONCE_TAIL_SIZE];
 
 	uint32_t tx_pktid; /* last id used; 0 = none yet */
 	bool swap_notified;
@@ -125,20 +125,20 @@ struct udco_peer {
 	 * set, TX rewrites the inner source snat*_local -> snat*_peer so the
 	 * wire carries this server's own assigned address, and RX rewrites the
 	 * inner destination back snat*_peer -> snat*_local.  Off (the daemon
-	 * uses per-route src hints instead) unless dco_peer_set_snat() is
+	 * uses per-route src hints instead) unless ldco_peer_set_snat() is
 	 * called.
 	 */
 	bool snat4, snat6;
 	struct in_addr snat4_local, snat4_peer;
 	struct in6_addr snat6_local, snat6_peer;
 
-	struct udco_key keys[2]; /* [DCO_KEY_SLOT_PRIMARY/SECONDARY] */
+	struct udco_key keys[2]; /* [LDCO_KEY_SLOT_PRIMARY/SECONDARY] */
 
 	int keepalive_interval; /* seconds, 0 = off */
 	int keepalive_timeout; /* seconds, 0 = off */
 	time_t last_tx, last_rx;
 
-	struct dco_peer_stats stats;
+	struct ldco_peer_stats stats;
 };
 
 /*
@@ -317,9 +317,9 @@ static void key_clear(struct udco_key *k)
 	memset(k, 0, sizeof(*k));
 }
 
-static const EVP_CIPHER *cipher_for(dco_cipher_t cipher, size_t klen)
+static const EVP_CIPHER *cipher_for(ldco_cipher_t cipher, size_t klen)
 {
-	if (cipher != DCO_CIPHER_AES_GCM)
+	if (cipher != LDCO_CIPHER_AES_GCM)
 		return NULL; /* AES-GCM only (what the API consumer uses) */
 	switch (klen) {
 	case 16:
@@ -333,7 +333,7 @@ static const EVP_CIPHER *cipher_for(dco_cipher_t cipher, size_t klen)
 	}
 }
 
-static int key_setup(struct udco_key *k, int key_id, dco_cipher_t cipher,
+static int key_setup(struct udco_key *k, int key_id, ldco_cipher_t cipher,
 		     const uint8_t *ekey, size_t eklen, const uint8_t *etail,
 		     const uint8_t *dkey, size_t dklen, const uint8_t *dtail)
 {
@@ -361,8 +361,8 @@ static int key_setup(struct udco_key *k, int key_id, dco_cipher_t cipher,
 	    EVP_DecryptInit_ex(k->dec, NULL, NULL, dkey, NULL) != 1)
 		goto err;
 
-	memcpy(k->enc_tail, etail, DCO_NONCE_TAIL_SIZE);
-	memcpy(k->dec_tail, dtail, DCO_NONCE_TAIL_SIZE);
+	memcpy(k->enc_tail, etail, LDCO_NONCE_TAIL_SIZE);
+	memcpy(k->dec_tail, dtail, LDCO_NONCE_TAIL_SIZE);
 	k->key_id = (uint8_t)key_id;
 	k->valid = true;
 	return 0;
@@ -432,10 +432,10 @@ static int replay_check(struct udco_key *k, uint32_t id)
 /* TX path: encrypt one payload and send it to a peer                   */
 /* ------------------------------------------------------------------ */
 
-static int udco_peer_tx(struct dco_context *dco, struct udco_peer *p,
+static int udco_peer_tx(struct ldco_context *dco, struct udco_peer *p,
 			const uint8_t *payload, size_t plen)
 {
-	struct udco_key *k = &p->keys[DCO_KEY_SLOT_PRIMARY];
+	struct udco_key *k = &p->keys[LDCO_KEY_SLOT_PRIMARY];
 	uint8_t out[UDCO_HDR_SIZE + UDCO_MAX_PKT];
 	uint8_t iv[UDCO_NONCE_SIZE];
 	int outl = 0, finl = 0;
@@ -470,7 +470,7 @@ static int udco_peer_tx(struct dco_context *dco, struct udco_peer *p,
 
 	/* nonce = packet id ‖ enc nonce tail */
 	put_be32(iv, pktid);
-	memcpy(iv + UDCO_PKTID_SIZE, k->enc_tail, DCO_NONCE_TAIL_SIZE);
+	memcpy(iv + UDCO_PKTID_SIZE, k->enc_tail, LDCO_NONCE_TAIL_SIZE);
 
 	uint8_t *tag = out + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
 	uint8_t *ct = tag + UDCO_TAG_SIZE;
@@ -610,7 +610,7 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 /* Tun-side TX: route by inner destination, encrypt, send               */
 /* ------------------------------------------------------------------ */
 
-static void udco_tun_tx(struct dco_context *dco, uint8_t *pkt, size_t len)
+static void udco_tun_tx(struct ldco_context *dco, uint8_t *pkt, size_t len)
 {
 	struct udco *u = dco->udco;
 	struct udco_peer *p = NULL;
@@ -648,7 +648,7 @@ static void udco_tun_tx(struct dco_context *dco, uint8_t *pkt, size_t len)
 /* RX path: one P_DATA datagram handed in by the API consumer           */
 /* ------------------------------------------------------------------ */
 
-int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
+int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	    size_t len, const struct sockaddr *src, socklen_t srclen)
 {
 	struct udco *u = dco->udco;
@@ -702,7 +702,7 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 
 	/* nonce = wire packet id ‖ dec nonce tail; AAD = op ‖ packet id */
 	memcpy(iv, pkt + UDCO_OP_SIZE, UDCO_PKTID_SIZE);
-	memcpy(iv + UDCO_PKTID_SIZE, k->dec_tail, DCO_NONCE_TAIL_SIZE);
+	memcpy(iv + UDCO_PKTID_SIZE, k->dec_tail, LDCO_NONCE_TAIL_SIZE);
 
 	const uint8_t *tag = pkt + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
 	const uint8_t *ct = tag + UDCO_TAG_SIZE;
@@ -752,7 +752,7 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 		owner = lookup_peer(u, AF_INET6, plain + 8);
 	else
 		return -EPROTONOSUPPORT;
-	if (dco->mode == DCO_MODE_MP) {
+	if (dco->mode == LDCO_MODE_MP) {
 		if (owner && owner != p)
 			return -EXDEV; /* source served by a different peer */
 		if (!owner && peer_count(u) > 1)
@@ -776,7 +776,7 @@ int udco_rx(struct dco_context *dco, int socket_fd, const uint8_t *pkt,
 /* Timers: keepalive TX + peer expiry                                   */
 /* ------------------------------------------------------------------ */
 
-static void udco_timer_tick(struct dco_context *dco)
+static void udco_timer_tick(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
 	time_t now = time(NULL);
@@ -800,7 +800,7 @@ static void udco_timer_tick(struct dco_context *dco)
 			purge_routes(u, peer_id);
 			if (dco->cbs.peer_del)
 				dco->cbs.peer_del(peer_id,
-						  DCO_DEL_PEER_REASON_EXPIRED,
+						  LDCO_DEL_PEER_REASON_EXPIRED,
 						  dco->user_data);
 			continue;
 		}
@@ -816,12 +816,12 @@ static void udco_timer_tick(struct dco_context *dco)
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
-int udco_get_fd(struct dco_context *dco)
+int udco_get_fd(struct ldco_context *dco)
 {
 	return dco->udco->epoll_fd;
 }
 
-int udco_process_events(struct dco_context *dco)
+int udco_process_events(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
 	struct epoll_event evs[8];
@@ -857,7 +857,7 @@ int udco_process_events(struct dco_context *dco)
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
 
-int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
+int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, int socket_fd, const struct sockaddr *remote,
 		  const struct in_addr *vpn_ipv4, const struct in6_addr *vpn_ipv6)
 {
@@ -922,7 +922,7 @@ int udco_new_peer(struct dco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	return 0;
 }
 
-int udco_set_peer(struct dco_context *dco, uint32_t peer_id,
+int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
 		  int keepalive_interval, int keepalive_timeout)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
@@ -936,7 +936,7 @@ int udco_set_peer(struct dco_context *dco, uint32_t peer_id,
 	return 0;
 }
 
-int udco_del_peer(struct dco_context *dco, uint32_t peer_id)
+int udco_del_peer(struct ldco_context *dco, uint32_t peer_id)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
@@ -949,7 +949,7 @@ int udco_del_peer(struct dco_context *dco, uint32_t peer_id)
 	return 0;
 }
 
-int udco_route_add(struct dco_context *dco, uint32_t peer_id, int family,
+int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 		   const uint8_t *addr, int prefixlen)
 {
 	struct udco *u = dco->udco;
@@ -998,7 +998,7 @@ int udco_route_add(struct dco_context *dco, uint32_t peer_id, int family,
 	return 0;
 }
 
-int udco_peer_set_snat(struct dco_context *dco, uint32_t peer_id, int family,
+int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 		       const uint8_t *local, const uint8_t *peer)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
@@ -1028,7 +1028,7 @@ int udco_peer_set_snat(struct dco_context *dco, uint32_t peer_id, int family,
 	return 0;
 }
 
-int udco_get_peer_stats(struct dco_context *dco, uint32_t peer_id)
+int udco_get_peer_stats(struct ldco_context *dco, uint32_t peer_id)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
@@ -1039,7 +1039,7 @@ int udco_get_peer_stats(struct dco_context *dco, uint32_t peer_id)
 	return 0;
 }
 
-int udco_get_all_peer_stats(struct dco_context *dco)
+int udco_get_all_peer_stats(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
 
@@ -1055,8 +1055,8 @@ int udco_get_all_peer_stats(struct dco_context *dco)
 /* Key management                                                       */
 /* ------------------------------------------------------------------ */
 
-int udco_new_key(struct dco_context *dco, uint32_t peer_id, int key_id,
-		 dco_key_slot_t slot, dco_cipher_t cipher,
+int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
+		 ldco_key_slot_t slot, ldco_cipher_t cipher,
 		 const uint8_t *encrypt_key, size_t encrypt_key_len,
 		 const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
 		 size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail)
@@ -1065,35 +1065,35 @@ int udco_new_key(struct dco_context *dco, uint32_t peer_id, int key_id,
 
 	if (!p)
 		return -ENOENT;
-	if (slot != DCO_KEY_SLOT_PRIMARY && slot != DCO_KEY_SLOT_SECONDARY)
+	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
 		return -EINVAL;
 	return key_setup(&p->keys[slot], key_id, cipher, encrypt_key,
 			 encrypt_key_len, encrypt_nonce_tail, decrypt_key,
 			 decrypt_key_len, decrypt_nonce_tail);
 }
 
-int udco_swap_keys(struct dco_context *dco, uint32_t peer_id)
+int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
 	if (!p)
 		return -ENOENT;
 
-	struct udco_key tmp = p->keys[DCO_KEY_SLOT_PRIMARY];
+	struct udco_key tmp = p->keys[LDCO_KEY_SLOT_PRIMARY];
 
-	p->keys[DCO_KEY_SLOT_PRIMARY] = p->keys[DCO_KEY_SLOT_SECONDARY];
-	p->keys[DCO_KEY_SLOT_SECONDARY] = tmp;
+	p->keys[LDCO_KEY_SLOT_PRIMARY] = p->keys[LDCO_KEY_SLOT_SECONDARY];
+	p->keys[LDCO_KEY_SLOT_SECONDARY] = tmp;
 	return 0;
 }
 
-int udco_del_key(struct dco_context *dco, uint32_t peer_id,
-		 dco_key_slot_t slot)
+int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
+		 ldco_key_slot_t slot)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
 	if (!p)
 		return -ENOENT;
-	if (slot != DCO_KEY_SLOT_PRIMARY && slot != DCO_KEY_SLOT_SECONDARY)
+	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
 		return -EINVAL;
 	key_clear(&p->keys[slot]);
 	return 0;
@@ -1108,29 +1108,29 @@ int udco_del_key(struct dco_context *dco, uint32_t peer_id,
  * set, udco_init() runs the data plane over it instead of opening
  * /dev/net/tun itself, and the embedder owns interface configuration
  * (addresses/routes/MTU) — udco only reads and writes packets.  Set via
- * dco_userspace_set_tun_fd() before dco_new(); consumed (reset to -1) by
+ * ldco_userspace_set_tun_fd() before ldco_new(); consumed (reset to -1) by
  * the next udco_init().  Process-global, like the LIBDCO_BACKEND backend
  * selection: one tunnel engine per process — g_engine tracks the live
  * instance so a tun fd can also be attached (or replaced) while the
  * engine is running, which is how the Android flow works: the fd only
  * exists after VpnService.establish(), i.e. mid-handshake, long after
- * dco_new().
+ * ldco_new().
  */
 static int g_pending_tun_fd = -1;
 static bool g_defer_tun;
-static struct dco_context *g_engine;
+static struct ldco_context *g_engine;
 
-void dco_userspace_set_tun_fd(int fd)
+void ldco_userspace_set_tun_fd(int fd)
 {
 	g_pending_tun_fd = fd;
 }
 
-void dco_userspace_defer_tun(void)
+void ldco_userspace_defer_tun(void)
 {
 	g_defer_tun = true;
 }
 
-int dco_userspace_attach_tun_fd(int fd)
+int ldco_userspace_attach_tun_fd(int fd)
 {
 	if (fd < 0)
 		return -EINVAL;
@@ -1191,7 +1191,7 @@ static int tun_open(const char *ifname)
 	return fd;
 }
 
-int udco_init(struct dco_context *dco)
+int udco_init(struct ldco_context *dco)
 {
 	struct udco *u = calloc(1, sizeof(*u));
 
@@ -1212,7 +1212,7 @@ int udco_init(struct dco_context *dco)
 		if (fl >= 0)
 			fcntl(u->tun_fd, F_SETFL, fl | O_NONBLOCK);
 	} else if (g_defer_tun) {
-		/* the embedder will dco_userspace_attach_tun_fd() later —
+		/* the embedder will ldco_userspace_attach_tun_fd() later —
 		 * until then the engine runs without a tunnel device
 		 */
 	} else {
@@ -1261,7 +1261,7 @@ err:
 	return -errno;
 }
 
-void udco_free(struct dco_context *dco)
+void udco_free(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
 

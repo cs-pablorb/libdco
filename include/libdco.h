@@ -18,46 +18,46 @@ extern "C" {
 #endif
 
 /** Size of the per-direction nonce tail appended by the AEAD cipher */
-#define DCO_NONCE_TAIL_SIZE 8
+#define LDCO_NONCE_TAIL_SIZE 8
 
 /**
  * Operating mode of the ovpn interface.
  * Must be fixed at creation time.
  */
 typedef enum {
-	DCO_MODE_P2P = 0, /**< point-to-point (client / static peer) */
-	DCO_MODE_MP = 1, /**< multi-peer (server) */
-} dco_mode_t;
+	LDCO_MODE_P2P = 0, /**< point-to-point (client / static peer) */
+	LDCO_MODE_MP = 1, /**< multi-peer (server) */
+} ldco_mode_t;
 
 /** AEAD cipher algorithm for data-channel encryption */
 typedef enum {
-	DCO_CIPHER_NONE,
-	DCO_CIPHER_AES_GCM,
-	DCO_CIPHER_CHACHA20_POLY1305,
-} dco_cipher_t;
+	LDCO_CIPHER_NONE,
+	LDCO_CIPHER_AES_GCM,
+	LDCO_CIPHER_CHACHA20_POLY1305,
+} ldco_cipher_t;
 
 /**
  * Key slot identifier.
  * The primary slot is used for active encryption; the secondary slot
  * holds the next key during a renegotiation.  After renegotiation the
- * caller promotes the secondary to primary via dco_swap_keys().
+ * caller promotes the secondary to primary via ldco_swap_keys().
  */
 typedef enum {
-	DCO_KEY_SLOT_PRIMARY = 0,
-	DCO_KEY_SLOT_SECONDARY = 1,
-} dco_key_slot_t;
+	LDCO_KEY_SLOT_PRIMARY = 0,
+	LDCO_KEY_SLOT_SECONDARY = 1,
+} ldco_key_slot_t;
 
 /** Reason the kernel deleted a peer */
 typedef enum {
-	DCO_DEL_PEER_REASON_TEARDOWN,
-	DCO_DEL_PEER_REASON_USERSPACE,
-	DCO_DEL_PEER_REASON_EXPIRED,
-	DCO_DEL_PEER_REASON_TRANSPORT_ERROR,
-	DCO_DEL_PEER_REASON_TRANSPORT_DISCONNECT,
-} dco_del_peer_reason_t;
+	LDCO_DEL_PEER_REASON_TEARDOWN,
+	LDCO_DEL_PEER_REASON_USERSPACE,
+	LDCO_DEL_PEER_REASON_EXPIRED,
+	LDCO_DEL_PEER_REASON_TRANSPORT_ERROR,
+	LDCO_DEL_PEER_REASON_TRANSPORT_DISCONNECT,
+} ldco_del_peer_reason_t;
 
 /** Per-peer traffic counters, delivered by the peer_stats callback */
-struct dco_peer_stats {
+struct ldco_peer_stats {
 	uint64_t link_rx_bytes;
 	uint64_t link_tx_bytes;
 	uint64_t link_rx_packets;
@@ -71,19 +71,19 @@ struct dco_peer_stats {
 /**
  * Asynchronous event callbacks.
  *
- * All callbacks are invoked from within dco_process_events().  The
- * @user_data pointer is the one passed to dco_new().
+ * All callbacks are invoked from within ldco_process_events().  The
+ * @user_data pointer is the one passed to ldco_new().
  *
- * Implementations must not call dco_process_events() re-entrantly.
- * Calling dco_del_peer() from within peer_del() is permitted.
- * Calling dco_get_peer_stats() from within any callback is silently
+ * Implementations must not call ldco_process_events() re-entrantly.
+ * Calling ldco_del_peer() from within peer_del() is permitted.
+ * Calling ldco_get_peer_stats() from within any callback is silently
  * ignored (the lock guard returns 0 without sending the request).
  *
  * Any callback may be NULL if the event is not of interest.
  */
-struct dco_callbacks {
+struct ldco_callbacks {
 	/** Kernel removed a peer (keepalive timeout, transport error, …) */
-	void (*peer_del)(uint32_t peer_id, dco_del_peer_reason_t reason,
+	void (*peer_del)(uint32_t peer_id, ldco_del_peer_reason_t reason,
 			 void *user_data);
 
 	/** Peer's remote endpoint changed (UDP roaming / NAT rebinding) */
@@ -93,28 +93,28 @@ struct dco_callbacks {
 	/**
 	 * Kernel requests a key rotation for this peer.
 	 * The caller should install a new key in the secondary slot and,
-	 * once ready, call dco_swap_keys().
+	 * once ready, call ldco_swap_keys().
 	 */
 	void (*key_swap_needed)(uint32_t peer_id, int key_id, void *user_data);
 
 	/**
-	 * Peer statistics, delivered after dco_get_peer_stats() or
-	 * dco_get_all_peer_stats() completes.
+	 * Peer statistics, delivered after ldco_get_peer_stats() or
+	 * ldco_get_all_peer_stats() completes.
 	 */
-	void (*peer_stats)(uint32_t peer_id, const struct dco_peer_stats *stats,
+	void (*peer_stats)(uint32_t peer_id, const struct ldco_peer_stats *stats,
 			   void *user_data);
 
 	/**
 	 * Userspace backend, TCP peers only: hand one fully-built data
 	 * packet back to the consumer to transmit.  Called from within
-	 * dco_process_events() in place of the UDP sendto().  Over TCP the
+	 * ldco_process_events() in place of the UDP sendto().  Over TCP the
 	 * control and data packets share one byte stream owned by the
 	 * consumer, so udco must not write the socket itself: the consumer
 	 * prepends the 2-byte big-endian length prefix and enqueues @buf on
 	 * that peer's ordered send buffer.  @buf is the bare data packet
 	 * (the length prefix is NOT included).  Never fires for UDP peers
 	 * or on the kernel backend.  A TCP peer cannot be created (see
-	 * dco_new_peer()) unless this callback is set.
+	 * ldco_new_peer()) unless this callback is set.
 	 *
 	 * @return  0 when enqueued, negative errno to drop the packet.
 	 */
@@ -123,41 +123,41 @@ struct dco_callbacks {
 };
 
 /** Opaque library handle */
-typedef struct dco_context dco_context_t;
+typedef struct ldco_context ldco_context_t;
 
 /*
  * Backend selection
  * -----------------
  * libdco normally drives the ovpn kernel module ("kernel" backend).  When
- * the environment variable LIBDCO_BACKEND is set to "userspace", dco_new()
+ * the environment variable LIBDCO_BACKEND is set to "userspace", ldco_new()
  * instead activates the userspace data-plane backend ("udco"): a tun
  * device named @ifname is created and the data channel (DATA_V2 AEAD
  * encrypt/decrypt, replay protection, keepalive, inner-IP routing) runs in
  * this process, wire-compatible with kernel DCO and stock OpenVPN.  Meant
  * for platforms without the ovpn kernel module (e.g. Android).  The API is
  * identical, with one extra obligation: the consumer owns its UDP sockets
- * and must feed every received P_DATA datagram to dco_rx() — unlike the
+ * and must feed every received P_DATA datagram to ldco_rx() — unlike the
  * kernel, udco cannot intercept data packets below the socket.
  *
  * For a TCP peer (the socket is a connected SOCK_STREAM) the consumer
  * additionally owns the byte-stream framing: it deframes the 2-byte
  * big-endian length prefix on the wire, feeds each complete P_DATA packet
- * to dco_rx(), and supplies the data_tx callback so udco can hand data
+ * to ldco_rx(), and supplies the data_tx callback so udco can hand data
  * packets back for the consumer to length-prefix and enqueue on the shared
  * control+data stream.  The transport (UDP vs TCP) is inferred from the
- * socket type, so dco_new_peer() takes no extra argument.
+ * socket type, so ldco_new_peer() takes no extra argument.
  */
 
 /**
- * dco_userspace_set_tun_fd - run the userspace data plane over a given fd
+ * ldco_userspace_set_tun_fd - run the userspace data plane over a given fd
  *
  * Userspace backend only.  By default udco creates its own tun device;
- * call this (before dco_new()) to make the next userspace dco_new() use
+ * call this (before ldco_new()) to make the next userspace ldco_new() use
  * @fd as the tunnel device instead.  This is how an embedder supplies a
  * tun fd whose creation it does not control — most importantly Android's
  * VpnService.establish() (use detachFd() to transfer ownership).
  *
- * libdco takes ownership of @fd (closes it in dco_free()) and sets it
+ * libdco takes ownership of @fd (closes it in ldco_free()) and sets it
  * non-blocking; the embedder remains responsible for the interface's
  * addresses, routes and MTU (e.g. via VpnService.Builder), as udco only
  * reads and writes packets.  Pass -1 to clear a previously-set fd.
@@ -165,87 +165,87 @@ typedef struct dco_context dco_context_t;
  * Process-global, mirroring the LIBDCO_BACKEND selection: one engine per
  * process.  No effect on the kernel backend.
  */
-void dco_userspace_set_tun_fd(int fd);
+void ldco_userspace_set_tun_fd(int fd);
 
 /**
- * dco_userspace_defer_tun - start the userspace backend without a tun fd
+ * ldco_userspace_defer_tun - start the userspace backend without a tun fd
  *
- * Call before dco_new() when the tunnel fd does not exist yet: the engine
+ * Call before ldco_new() when the tunnel fd does not exist yet: the engine
  * comes up tun-less (decrypted packets are dropped, nothing is read for
  * encryption) and the fd is supplied later via
- * dco_userspace_attach_tun_fd().  This matches Android's VpnService flow,
+ * ldco_userspace_attach_tun_fd().  This matches Android's VpnService flow,
  * where the fd is only born from Builder.establish() once the pushed
- * configuration is known — i.e. mid-handshake, long after dco_new().
+ * configuration is known — i.e. mid-handshake, long after ldco_new().
  */
-void dco_userspace_defer_tun(void);
+void ldco_userspace_defer_tun(void);
 
 /**
- * dco_userspace_attach_tun_fd - attach/replace the tun fd at runtime
+ * ldco_userspace_attach_tun_fd - attach/replace the tun fd at runtime
  *
  * Attach @fd (made non-blocking, ownership transferred) to the running
  * userspace engine, replacing and closing any previous tunnel fd.  If the
- * engine is not up yet, behaves like dco_userspace_set_tun_fd().
+ * engine is not up yet, behaves like ldco_userspace_set_tun_fd().
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_userspace_attach_tun_fd(int fd);
+int ldco_userspace_attach_tun_fd(int fd);
 
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
 
 /**
- * dco_new - create a new ovpn interface and initialise the library
+ * ldco_new - create a new ovpn interface and initialise the library
  *
  * Creates a network interface of type "ovpn" with the given @ifname and
  * @mode, opens a generic-netlink socket and subscribes to kernel event
  * notifications.
  *
  * @ifname     interface name to create (e.g. "tun0")
- * @mode       DCO_MODE_P2P for client/p2p, DCO_MODE_MP for server
+ * @mode       LDCO_MODE_P2P for client/p2p, LDCO_MODE_MP for server
  * @cbs        callback table; individual entries may be NULL
  * @user_data  opaque pointer forwarded verbatim to every callback
  *
  * @return  allocated handle on success; NULL on failure with errno set
  */
-dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
-		       const struct dco_callbacks *cbs, void *user_data);
+ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
+		       const struct ldco_callbacks *cbs, void *user_data);
 
 /**
- * dco_free - destroy the ovpn interface and release all resources
+ * ldco_free - destroy the ovpn interface and release all resources
  *
- * Deletes the network interface created by dco_new() and closes the
+ * Deletes the network interface created by ldco_new() and closes the
  * netlink socket.  The handle must not be used after this call.
  */
-void dco_free(dco_context_t *dco);
+void ldco_free(ldco_context_t *dco);
 
 /* ------------------------------------------------------------------ */
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
 /**
- * dco_get_fd - return the file descriptor to poll for kernel events
+ * ldco_get_fd - return the file descriptor to poll for kernel events
  *
  * Add the returned fd to an event loop (epoll, poll, select, …) and
- * call dco_process_events() when it becomes readable.
+ * call ldco_process_events() when it becomes readable.
  *
  * @return  fd ≥ 0, or -1 on error
  */
-int dco_get_fd(dco_context_t *dco);
+int ldco_get_fd(ldco_context_t *dco);
 
 /**
- * dco_process_events - read and dispatch pending kernel notifications
+ * ldco_process_events - read and dispatch pending kernel notifications
  *
  * Processes all messages currently available on the netlink socket and
- * fires the appropriate dco_callbacks.  Non-blocking: returns as soon
+ * fires the appropriate ldco_callbacks.  Non-blocking: returns as soon
  * as no more messages are available.
  *
  * @return  0 on success, negative errno on fatal error
  */
-int dco_process_events(dco_context_t *dco);
+int ldco_process_events(ldco_context_t *dco);
 
 /**
- * dco_rx - hand an inbound data-channel datagram to the backend
+ * ldco_rx - hand an inbound data-channel datagram to the backend
  *
  * Userspace backend only (see "Backend selection" above): the consumer
  * reads its UDP sockets and must pass every datagram whose opcode is
@@ -262,7 +262,7 @@ int dco_process_events(dco_context_t *dco);
  *
  * @return  0 when consumed, negative errno when dropped
  */
-int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
+int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	   const struct sockaddr *src, socklen_t srclen);
 
 /* ------------------------------------------------------------------ */
@@ -270,7 +270,7 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 /* ------------------------------------------------------------------ */
 
 /**
- * dco_new_peer - register a new peer with the kernel
+ * ldco_new_peer - register a new peer with the kernel
  *
  * @peer_id    caller-assigned identifier; must be unique per interface
  *             (the netlink handle reported in events and used by the
@@ -300,31 +300,31 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
 		 const struct in6_addr *vpn_ipv6);
 
 /**
- * dco_set_peer - configure keepalive parameters for a peer
+ * ldco_set_peer - configure keepalive parameters for a peer
  *
  * Pass 0 to disable a timer, -1 to leave the current value unchanged.
  * @mss is reserved for future MSS clamping support and currently ignored.
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
+int ldco_set_peer(ldco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 		 int keepalive_timeout, int mss);
 
 /**
- * dco_del_peer - remove a peer from the kernel
+ * ldco_del_peer - remove a peer from the kernel
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_del_peer(dco_context_t *dco, uint32_t peer_id);
+int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id);
 
 /**
- * dco_route_add - map a destination prefix to the peer that serves it
+ * ldco_route_add - map a destination prefix to the peer that serves it
  *
  * Adds an entry to the data plane's inner-IP routing table: traffic to
  * @dst4/@dst6 (a /@prefixlen prefix) is forwarded to @peer_id.  This is
@@ -341,12 +341,12 @@ int dco_del_peer(dco_context_t *dco, uint32_t peer_id);
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen);
 
 /**
- * dco_peer_set_snat - static per-peer source-NAT for a single-address tun
+ * ldco_peer_set_snat - static per-peer source-NAT for a single-address tun
  *
  * For embedders whose device carries a single VPN address (Android's
  * VpnService cannot attach a per-route source address, so the OS sources
@@ -367,95 +367,95 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 		      const void *local, const void *peer);
 
 /**
- * dco_get_peer_stats - request traffic statistics for one peer
+ * ldco_get_peer_stats - request traffic statistics for one peer
  *
  * Synchronous: blocks until the kernel reply is received, then invokes
  * the peer_stats callback before returning.  If called from within a
- * dco_process_events() callback the call is a no-op (returns 0).
+ * ldco_process_events() callback the call is a no-op (returns 0).
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_get_peer_stats(dco_context_t *dco, uint32_t peer_id);
+int ldco_get_peer_stats(ldco_context_t *dco, uint32_t peer_id);
 
 /**
- * dco_get_all_peer_stats - request statistics for all peers (MP mode)
+ * ldco_get_all_peer_stats - request statistics for all peers (MP mode)
  *
  * Issues a netlink dump; the peer_stats callback is invoked once per
- * peer.  Same re-entrancy rules as dco_get_peer_stats() apply.
+ * peer.  Same re-entrancy rules as ldco_get_peer_stats() apply.
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_get_all_peer_stats(dco_context_t *dco);
+int ldco_get_all_peer_stats(ldco_context_t *dco);
 
 /* ------------------------------------------------------------------ */
 /* Key management                                                       */
 /* ------------------------------------------------------------------ */
 
 /**
- * dco_new_key - install a data-channel key for a peer
+ * ldco_new_key - install a data-channel key for a peer
  *
  * @peer_id             target peer
  * @key_id              key identifier (0–7, matching the OpenVPN key-id)
- * @slot                DCO_KEY_SLOT_PRIMARY or DCO_KEY_SLOT_SECONDARY
+ * @slot                LDCO_KEY_SLOT_PRIMARY or LDCO_KEY_SLOT_SECONDARY
  * @cipher              cipher algorithm
  * @encrypt_key         raw encryption key material
  * @encrypt_key_len     length of @encrypt_key in bytes
- * @encrypt_nonce_tail  DCO_NONCE_TAIL_SIZE bytes; nonce suffix for encryption
+ * @encrypt_nonce_tail  LDCO_NONCE_TAIL_SIZE bytes; nonce suffix for encryption
  * @decrypt_key         raw decryption key material
  * @decrypt_key_len     length of @decrypt_key in bytes
- * @decrypt_nonce_tail  DCO_NONCE_TAIL_SIZE bytes; nonce suffix for decryption
+ * @decrypt_nonce_tail  LDCO_NONCE_TAIL_SIZE bytes; nonce suffix for decryption
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
-		dco_key_slot_t slot, dco_cipher_t cipher,
+int ldco_new_key(ldco_context_t *dco, uint32_t peer_id, int key_id,
+		ldco_key_slot_t slot, ldco_cipher_t cipher,
 		const uint8_t *encrypt_key, size_t encrypt_key_len,
 		const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
 		size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail);
 
 /**
- * dco_swap_keys - atomically promote the secondary key to primary
+ * ldco_swap_keys - atomically promote the secondary key to primary
  *
  * The previous primary key moves to the secondary slot and will be
- * removed on the next dco_del_key() call.
+ * removed on the next ldco_del_key() call.
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_swap_keys(dco_context_t *dco, uint32_t peer_id);
+int ldco_swap_keys(ldco_context_t *dco, uint32_t peer_id);
 
 /**
- * dco_del_key - remove the key in a given slot for a peer
+ * ldco_del_key - remove the key in a given slot for a peer
  *
  * @return  0 on success, negative errno on failure
  */
-int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot);
+int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot);
 
 /* ------------------------------------------------------------------ */
 /* Introspection                                                        */
 /* ------------------------------------------------------------------ */
 
 /**
- * dco_is_available - check whether the ovpn kernel module is loaded
+ * ldco_is_available - check whether the ovpn kernel module is loaded
  *
  * @return  1 if the module is present and the genl family resolves,
  *          0 otherwise
  */
-int dco_is_available(void);
+int ldco_is_available(void);
 
 /**
- * dco_get_version - return a string identifying the kernel module version
+ * ldco_get_version - return a string identifying the kernel module version
  *
  * For the in-tree ovpn module (Linux ≥ 6.16) returns the kernel release
  * string.  For the backports module reads /sys/module/ovpn/version.
  * Returns "N/A" if the module is not loaded.
  *
- * The returned pointer is valid until the next call to dco_get_version().
+ * The returned pointer is valid until the next call to ldco_get_version().
  */
-const char *dco_get_version(void);
+const char *ldco_get_version(void);
 
 #ifdef __cplusplus
 }

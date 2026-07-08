@@ -33,7 +33,7 @@
 #include <netlink/netlink.h>
 #include <netlink/socket.h>
 
-#include "dco_private.h"
+#include "ldco_private.h"
 #include "libdco.h"
 
 /*
@@ -153,7 +153,7 @@ static int rtnl_talk(struct rtnl_buf *buf)
 	return 0;
 }
 
-static int ovpn_iface_new(const char *ifname, dco_mode_t mode)
+static int ovpn_iface_new(const char *ifname, ldco_mode_t mode)
 {
 	struct rtnl_buf buf = {};
 
@@ -171,7 +171,7 @@ static int ovpn_iface_new(const char *ifname, dco_mode_t mode)
 	struct rtattr *info_data = rtnl_buf_nest_start(&buf, IFLA_INFO_DATA);
 	/* IFLA_OVPN_MODE is NLA_U8 in the kernel policy */
 	rtnl_buf_put_u8(&buf, IFLA_OVPN_MODE,
-			mode == DCO_MODE_MP ? OVPN_MODE_MP : OVPN_MODE_P2P);
+			mode == LDCO_MODE_MP ? OVPN_MODE_MP : OVPN_MODE_P2P);
 	rtnl_buf_nest_end(&buf, info_data);
 	rtnl_buf_nest_end(&buf, linkinfo);
 
@@ -259,38 +259,38 @@ static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 /* ------------------------------------------------------------------ */
 
 /* libnl < 3.11.0 does not have nla_get_uint(); implement locally. */
-static uint64_t dco_nla_get_uint(struct nlattr *attr)
+static uint64_t ldco_nla_get_uint(struct nlattr *attr)
 {
 	return nla_len(attr) == sizeof(uint32_t) ? (uint64_t)nla_get_u32(attr) :
 						   nla_get_u64(attr);
 }
 
-static void parse_peer_stats(struct dco_peer_stats *s, struct nlattr *tb[])
+static void parse_peer_stats(struct ldco_peer_stats *s, struct nlattr *tb[])
 {
 	if (tb[OVPN_A_PEER_LINK_RX_BYTES])
 		s->link_rx_bytes =
-			dco_nla_get_uint(tb[OVPN_A_PEER_LINK_RX_BYTES]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_LINK_RX_BYTES]);
 	if (tb[OVPN_A_PEER_LINK_TX_BYTES])
 		s->link_tx_bytes =
-			dco_nla_get_uint(tb[OVPN_A_PEER_LINK_TX_BYTES]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_LINK_TX_BYTES]);
 	if (tb[OVPN_A_PEER_LINK_RX_PACKETS])
 		s->link_rx_packets =
-			dco_nla_get_uint(tb[OVPN_A_PEER_LINK_RX_PACKETS]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_LINK_RX_PACKETS]);
 	if (tb[OVPN_A_PEER_LINK_TX_PACKETS])
 		s->link_tx_packets =
-			dco_nla_get_uint(tb[OVPN_A_PEER_LINK_TX_PACKETS]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_LINK_TX_PACKETS]);
 	if (tb[OVPN_A_PEER_VPN_RX_BYTES])
 		s->vpn_rx_bytes =
-			dco_nla_get_uint(tb[OVPN_A_PEER_VPN_RX_BYTES]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_VPN_RX_BYTES]);
 	if (tb[OVPN_A_PEER_VPN_TX_BYTES])
 		s->vpn_tx_bytes =
-			dco_nla_get_uint(tb[OVPN_A_PEER_VPN_TX_BYTES]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_VPN_TX_BYTES]);
 	if (tb[OVPN_A_PEER_VPN_RX_PACKETS])
 		s->vpn_rx_packets =
-			dco_nla_get_uint(tb[OVPN_A_PEER_VPN_RX_PACKETS]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_VPN_RX_PACKETS]);
 	if (tb[OVPN_A_PEER_VPN_TX_PACKETS])
 		s->vpn_tx_packets =
-			dco_nla_get_uint(tb[OVPN_A_PEER_VPN_TX_PACKETS]);
+			ldco_nla_get_uint(tb[OVPN_A_PEER_VPN_TX_PACKETS]);
 }
 
 /*
@@ -299,7 +299,7 @@ static void parse_peer_stats(struct dco_peer_stats *s, struct nlattr *tb[])
  * PEER_GET replies arrive inside the synchronous ovpn_nl_msg_send() loop
  * and there is no deferred pending event to dispatch afterwards.
  */
-static int handle_peer_get(struct dco_context *dco, struct nlattr *attrs[])
+static int handle_peer_get(struct ldco_context *dco, struct nlattr *attrs[])
 {
 	if (!attrs[OVPN_A_PEER])
 		return NL_SKIP;
@@ -312,7 +312,7 @@ static int handle_peer_get(struct dco_context *dco, struct nlattr *attrs[])
 		return NL_SKIP;
 
 	uint32_t peer_id = nla_get_u32(tb[OVPN_A_PEER_ID]);
-	struct dco_peer_stats stats = {};
+	struct ldco_peer_stats stats = {};
 
 	parse_peer_stats(&stats, tb);
 
@@ -323,33 +323,33 @@ static int handle_peer_get(struct dco_context *dco, struct nlattr *attrs[])
 }
 
 /* Verify the message targets our interface; ignore foreign messages. */
-static bool iface_check(struct dco_context *dco, struct nlattr *attrs[])
+static bool iface_check(struct ldco_context *dco, struct nlattr *attrs[])
 {
 	if (!attrs[OVPN_A_IFINDEX])
 		return false;
 	return nla_get_u32(attrs[OVPN_A_IFINDEX]) == dco->ifindex;
 }
 
-/* Queue a deferred notification for later dispatch (see dco_drain_pending).
+/* Queue a deferred notification for later dispatch (see ldco_drain_pending).
  * Called from message handlers inside nl_recvmsgs(), where firing a user
  * callback directly would re-enter the non-re-entrant libnl.
  */
-static void pending_push(struct dco_context *dco,
-			 const struct dco_pending_event *ev)
+static void pending_push(struct ldco_context *dco,
+			 const struct ldco_pending_event *ev)
 {
-	if (dco->pending_count >= DCO_PENDING_MAX) {
+	if (dco->pending_count >= LDCO_PENDING_MAX) {
 		fprintf(stderr,
 			"libdco: pending event queue full, dropping notification (type %d peer %u)\n",
 			ev->type, ev->peer_id);
 		return;
 	}
 	unsigned int tail =
-		(dco->pending_head + dco->pending_count) % DCO_PENDING_MAX;
+		(dco->pending_head + dco->pending_count) % LDCO_PENDING_MAX;
 	dco->pending[tail] = *ev;
 	dco->pending_count++;
 }
 
-static int handle_peer_del_ntf(struct dco_context *dco, struct nlattr *attrs[])
+static int handle_peer_del_ntf(struct ldco_context *dco, struct nlattr *attrs[])
 {
 	if (!iface_check(dco, attrs) || !attrs[OVPN_A_PEER])
 		return NL_STOP;
@@ -362,7 +362,7 @@ static int handle_peer_del_ntf(struct dco_context *dco, struct nlattr *attrs[])
 	if (!tb[OVPN_A_PEER_ID] || !tb[OVPN_A_PEER_DEL_REASON])
 		return NL_STOP;
 
-	struct dco_pending_event ev = {
+	struct ldco_pending_event ev = {
 		.type = OVPN_CMD_PEER_DEL_NTF,
 		.peer_id = nla_get_u32(tb[OVPN_A_PEER_ID]),
 		.del_reason = nla_get_u32(tb[OVPN_A_PEER_DEL_REASON]),
@@ -371,7 +371,7 @@ static int handle_peer_del_ntf(struct dco_context *dco, struct nlattr *attrs[])
 	return NL_OK;
 }
 
-static int handle_peer_float_ntf(struct dco_context *dco,
+static int handle_peer_float_ntf(struct ldco_context *dco,
 				 struct nlattr *attrs[])
 {
 	if (!iface_check(dco, attrs) || !attrs[OVPN_A_PEER])
@@ -385,7 +385,7 @@ static int handle_peer_float_ntf(struct dco_context *dco,
 	if (!tb[OVPN_A_PEER_ID] || !tb[OVPN_A_PEER_REMOTE_PORT])
 		return NL_STOP;
 
-	struct dco_pending_event ev = { .type = OVPN_CMD_PEER_FLOAT_NTF };
+	struct ldco_pending_event ev = { .type = OVPN_CMD_PEER_FLOAT_NTF };
 	struct sockaddr_storage *ss = &ev.float_addr;
 
 	if (tb[OVPN_A_PEER_REMOTE_IPV4]) {
@@ -415,7 +415,7 @@ static int handle_peer_float_ntf(struct dco_context *dco,
 	return NL_OK;
 }
 
-static int handle_key_swap_ntf(struct dco_context *dco, struct nlattr *attrs[])
+static int handle_key_swap_ntf(struct ldco_context *dco, struct nlattr *attrs[])
 {
 	if (!iface_check(dco, attrs) || !attrs[OVPN_A_KEYCONF])
 		return NL_STOP;
@@ -429,7 +429,7 @@ static int handle_key_swap_ntf(struct dco_context *dco, struct nlattr *attrs[])
 	if (!tb[OVPN_A_KEYCONF_PEER_ID] || !tb[OVPN_A_KEYCONF_KEY_ID])
 		return NL_STOP;
 
-	struct dco_pending_event ev = {
+	struct ldco_pending_event ev = {
 		.type = OVPN_CMD_KEY_SWAP_NTF,
 		.peer_id = nla_get_u32(tb[OVPN_A_KEYCONF_PEER_ID]),
 		.key_id = nla_get_u16(tb[OVPN_A_KEYCONF_KEY_ID]),
@@ -446,7 +446,7 @@ static int mcast_family_handler(struct nl_msg *msg, void *arg)
 {
 	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
 	struct nlattr *tb[CTRL_ATTR_MAX + 1];
-	struct dco_context *dco = arg;
+	struct ldco_context *dco = arg;
 
 	nla_parse(tb, CTRL_ATTR_MAX, genlmsg_attrdata(gnlh, 0),
 		  genlmsg_attrlen(gnlh, 0), NULL);
@@ -482,7 +482,7 @@ static int mcast_family_handler(struct nl_msg *msg, void *arg)
 /* Top-level message dispatcher, registered as NL_CB_VALID */
 static int ovpn_handle_msg(struct nl_msg *msg, void *arg)
 {
-	struct dco_context *dco = arg;
+	struct ldco_context *dco = arg;
 	struct nlmsghdr *nlh = nlmsg_hdr(msg);
 	struct genlmsghdr *gnlh = genlmsg_hdr(nlh);
 
@@ -521,7 +521,7 @@ static int ovpn_handle_msg(struct nl_msg *msg, void *arg)
 /* Internal send / receive helpers                                       */
 /* ------------------------------------------------------------------ */
 
-int dco_nl_recvmsgs(struct dco_context *dco, const char *prefix)
+int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix)
 {
 	dco->locked = true;
 	int ret = nl_recvmsgs(dco->nl_sock, dco->nl_cb);
@@ -556,7 +556,7 @@ int dco_nl_recvmsgs(struct dco_context *dco, const char *prefix)
 	return ret;
 }
 
-struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd)
+struct nl_msg *ldco_nlmsg_create(struct ldco_context *dco, uint8_t cmd)
 {
 	struct nl_msg *msg = nlmsg_alloc();
 
@@ -571,10 +571,10 @@ struct nl_msg *dco_nlmsg_create(struct dco_context *dco, uint8_t cmd)
 	return msg;
 }
 
-static void dco_drain_pending(struct dco_context *dco);
+static void ldco_drain_pending(struct ldco_context *dco);
 
 /* Safety bound so a never-arriving reply cannot hang the caller forever */
-#define DCO_REPLY_TIMEOUT_MS 5000
+#define LDCO_REPLY_TIMEOUT_MS 5000
 
 /*
  * Send @msg synchronously: wait until the kernel ACKs or returns an
@@ -586,7 +586,7 @@ static void dco_drain_pending(struct dco_context *dco);
  * any notifications that arrive interleaved with the reply are queued
  * and dispatched once the command completes.
  */
-int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
+int ldco_nl_msg_send(struct ldco_context *dco, struct nl_msg *msg,
 		    const char *prefix)
 {
 	int fd = nl_socket_get_fd(dco->nl_sock);
@@ -599,13 +599,13 @@ int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 		fprintf(stderr, "libdco %s: nl_send failed: %s\n", prefix,
 			nl_geterror(ret));
 		dco->status = 0;
-		dco_drain_pending(dco);
+		ldco_drain_pending(dco);
 		return -EIO;
 	}
 
 	while (dco->status == 1) {
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
-		int p = poll(&pfd, 1, DCO_REPLY_TIMEOUT_MS);
+		int p = poll(&pfd, 1, LDCO_REPLY_TIMEOUT_MS);
 
 		if (p < 0) {
 			if (errno == EINTR)
@@ -614,7 +614,7 @@ int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 			fprintf(stderr, "libdco %s: poll failed: %s\n", prefix,
 				strerror(errno));
 			dco->status = 0;
-			dco_drain_pending(dco);
+			ldco_drain_pending(dco);
 			return ret;
 		}
 		if (p == 0) {
@@ -622,22 +622,22 @@ int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 				"libdco %s: timed out waiting for kernel reply\n",
 				prefix);
 			dco->status = 0;
-			dco_drain_pending(dco);
+			ldco_drain_pending(dco);
 			return -ETIMEDOUT;
 		}
 
-		ret = dco_nl_recvmsgs(dco, prefix);
+		ret = ldco_nl_recvmsgs(dco, prefix);
 		if (ret < 0 && ret != -NLE_INTR && ret != -NLE_AGAIN) {
 			/* fatal receive error: stop, don't spin forever */
 			dco->status = 0;
-			dco_drain_pending(dco);
+			ldco_drain_pending(dco);
 			return ret;
 		}
 	}
 
 	ret = dco->status;
 	/* dispatch any notifications collected alongside the reply */
-	dco_drain_pending(dco);
+	ldco_drain_pending(dco);
 	return ret;
 }
 
@@ -645,7 +645,7 @@ int dco_nl_msg_send(struct dco_context *dco, struct nl_msg *msg,
 /* Multicast group registration                                          */
 /* ------------------------------------------------------------------ */
 
-static int ovpn_get_mcast_id(struct dco_context *dco)
+static int ovpn_get_mcast_id(struct ldco_context *dco)
 {
 	dco->ovpn_mcast_id = -ENOENT;
 
@@ -664,7 +664,7 @@ static int ovpn_get_mcast_id(struct dco_context *dco)
 		return -EMSGSIZE;
 	}
 
-	int ret = dco_nl_msg_send(dco, msg, __func__);
+	int ret = ldco_nl_msg_send(dco, msg, __func__);
 
 	if (ret < 0)
 		return ret;
@@ -676,7 +676,7 @@ static int ovpn_get_mcast_id(struct dco_context *dco)
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
 
-static void dco_context_free(struct dco_context *dco)
+static void ldco_context_free(struct ldco_context *dco)
 {
 	if (!dco)
 		return;
@@ -688,20 +688,20 @@ static void dco_context_free(struct dco_context *dco)
 }
 
 /* The userspace backend is selected by LIBDCO_BACKEND=userspace */
-static bool dco_backend_userspace(void)
+static bool ldco_backend_userspace(void)
 {
 	const char *env = getenv("LIBDCO_BACKEND");
 
 	return env && strcmp(env, "userspace") == 0;
 }
 
-dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
-		       const struct dco_callbacks *cbs, void *user_data)
+ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
+		       const struct ldco_callbacks *cbs, void *user_data)
 {
 	int ret;
 
-	if (dco_backend_userspace()) {
-		struct dco_context *dco = calloc(1, sizeof(*dco));
+	if (ldco_backend_userspace()) {
+		struct ldco_context *dco = calloc(1, sizeof(*dco));
 
 		if (!dco)
 			return NULL;
@@ -725,7 +725,7 @@ dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
 		return NULL;
 	}
 
-	struct dco_context *dco = calloc(1, sizeof(*dco));
+	struct ldco_context *dco = calloc(1, sizeof(*dco));
 
 	if (!dco) {
 		ovpn_iface_del(if_nametoindex(ifname));
@@ -761,7 +761,7 @@ dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
 	setsockopt(nl_socket_get_fd(dco->nl_sock), SOL_NETLINK, NETLINK_EXT_ACK,
 		   &one, sizeof(one));
 
-	/* Non-blocking so dco_process_events() can drain without hanging */
+	/* Non-blocking so ldco_process_events() can drain without hanging */
 	nl_socket_set_nonblocking(dco->nl_sock);
 
 	/* CLOEXEC so child processes don't inherit the socket */
@@ -817,11 +817,11 @@ dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
 
 err_iface:
 	ovpn_iface_del(dco->ifindex);
-	dco_context_free(dco);
+	ldco_context_free(dco);
 	return NULL;
 }
 
-void dco_free(dco_context_t *dco)
+void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
@@ -831,14 +831,14 @@ void dco_free(dco_context_t *dco)
 		return;
 	}
 	ovpn_iface_del(dco->ifindex);
-	dco_context_free(dco);
+	ldco_context_free(dco);
 }
 
 /* ------------------------------------------------------------------ */
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
-int dco_get_fd(dco_context_t *dco)
+int ldco_get_fd(ldco_context_t *dco)
 {
 	if (dco && dco->udco)
 		return udco_get_fd(dco);
@@ -851,14 +851,14 @@ int dco_get_fd(dco_context_t *dco)
  * Fire the appropriate callback for the pending event that was populated
  * by a message handler, then clear the pending state.
  */
-static void dispatch_one(struct dco_context *dco,
-			 const struct dco_pending_event *ev)
+static void dispatch_one(struct ldco_context *dco,
+			 const struct ldco_pending_event *ev)
 {
 	switch (ev->type) {
 	case OVPN_CMD_PEER_DEL_NTF:
 		if (dco->cbs.peer_del)
 			dco->cbs.peer_del(ev->peer_id,
-					  (dco_del_peer_reason_t)ev->del_reason,
+					  (ldco_del_peer_reason_t)ev->del_reason,
 					  dco->user_data);
 		break;
 
@@ -887,35 +887,35 @@ static void dispatch_one(struct dco_context *dco,
 /*
  * Fire callbacks for all queued notifications, in arrival order.  Runs
  * with the libnl lock released, so a callback may legitimately issue a
- * synchronous command (e.g. dco_del_peer from peer_del); that nested
+ * synchronous command (e.g. ldco_del_peer from peer_del); that nested
  * call may enqueue more events but its own drain returns immediately
  * thanks to @draining, and this outer loop picks them up.  Each event is
  * copied out before its callback runs, so the queue may be mutated
  * (re-entrantly) during dispatch without invalidating it.
  */
-static void dco_drain_pending(struct dco_context *dco)
+static void ldco_drain_pending(struct ldco_context *dco)
 {
 	if (dco->draining)
 		return;
 	dco->draining = true;
 	while (dco->pending_count > 0) {
-		struct dco_pending_event ev = dco->pending[dco->pending_head];
+		struct ldco_pending_event ev = dco->pending[dco->pending_head];
 
-		dco->pending_head = (dco->pending_head + 1) % DCO_PENDING_MAX;
+		dco->pending_head = (dco->pending_head + 1) % LDCO_PENDING_MAX;
 		dco->pending_count--;
 		dispatch_one(dco, &ev);
 	}
 	dco->draining = false;
 }
 
-int dco_process_events(dco_context_t *dco)
+int ldco_process_events(ldco_context_t *dco)
 {
 	if (dco->udco)
 		return udco_process_events(dco);
 
-	int ret = dco_nl_recvmsgs(dco, __func__);
+	int ret = ldco_nl_recvmsgs(dco, __func__);
 
-	dco_drain_pending(dco);
+	ldco_drain_pending(dco);
 	return ret;
 }
 
@@ -923,7 +923,7 @@ int dco_process_events(dco_context_t *dco)
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
 
-int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
 		 const struct in6_addr *vpn_ipv6)
@@ -932,7 +932,7 @@ int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		return udco_new_peer(dco, peer_id, tx_id, rx_id, socket_fd,
 				     remote, vpn_ipv4, vpn_ipv6);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_NEW);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_NEW);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1007,21 +1007,21 @@ int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		goto err;
 
 	nla_nest_end(msg, peer_nest);
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
+int ldco_set_peer(ldco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 		 int keepalive_timeout, int mss __attribute__((unused)))
 {
 	if (dco->udco)
 		return udco_set_peer(dco, peer_id, keepalive_interval,
 				     keepalive_timeout);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_SET);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_SET);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1043,19 +1043,19 @@ int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 		goto err;
 
 	nla_nest_end(msg, peer_nest);
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_del_peer(dco_context_t *dco, uint32_t peer_id)
+int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 {
 	if (dco->udco)
 		return udco_del_peer(dco, peer_id);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_DEL);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_DEL);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1068,26 +1068,26 @@ int dco_del_peer(dco_context_t *dco, uint32_t peer_id)
 		goto err;
 	nla_nest_end(msg, peer_nest);
 
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-static int get_peer_stats_impl(dco_context_t *dco, uint32_t peer_id, bool dump)
+static int get_peer_stats_impl(ldco_context_t *dco, uint32_t peer_id, bool dump)
 {
 	if (dco->locked)
 		return 0;
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_PEER_GET);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_GET);
 
 	if (!msg)
 		return -ENOMEM;
 
 	if (dump) {
 		/* The PEER_GET dump policy only permits OVPN_A_IFINDEX (already
-		 * added by dco_nlmsg_create); an OVPN_A_PEER nest here would be
+		 * added by ldco_nlmsg_create); an OVPN_A_PEER nest here would be
 		 * rejected with EINVAL by strict dump validation.
 		 */
 		nlmsg_hdr(msg)->nlmsg_flags |= NLM_F_DUMP;
@@ -1101,21 +1101,21 @@ static int get_peer_stats_impl(dco_context_t *dco, uint32_t peer_id, bool dump)
 		nla_nest_end(msg, peer_nest);
 	}
 
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_get_peer_stats(dco_context_t *dco, uint32_t peer_id)
+int ldco_get_peer_stats(ldco_context_t *dco, uint32_t peer_id)
 {
 	if (dco->udco)
 		return udco_get_peer_stats(dco, peer_id);
 	return get_peer_stats_impl(dco, peer_id, false);
 }
 
-int dco_get_all_peer_stats(dco_context_t *dco)
+int ldco_get_all_peer_stats(ldco_context_t *dco)
 {
 	if (dco->udco)
 		return udco_get_all_peer_stats(dco);
@@ -1126,20 +1126,20 @@ int dco_get_all_peer_stats(dco_context_t *dco)
 /* Key management                                                       */
 /* ------------------------------------------------------------------ */
 
-static enum ovpn_cipher_alg cipher_to_ovpn(dco_cipher_t cipher)
+static enum ovpn_cipher_alg cipher_to_ovpn(ldco_cipher_t cipher)
 {
 	switch (cipher) {
-	case DCO_CIPHER_AES_GCM:
+	case LDCO_CIPHER_AES_GCM:
 		return OVPN_CIPHER_ALG_AES_GCM;
-	case DCO_CIPHER_CHACHA20_POLY1305:
+	case LDCO_CIPHER_CHACHA20_POLY1305:
 		return OVPN_CIPHER_ALG_CHACHA20_POLY1305;
 	default:
 		return OVPN_CIPHER_ALG_NONE;
 	}
 }
 
-int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
-		dco_key_slot_t slot, dco_cipher_t cipher,
+int ldco_new_key(ldco_context_t *dco, uint32_t peer_id, int key_id,
+		ldco_key_slot_t slot, ldco_cipher_t cipher,
 		const uint8_t *encrypt_key, size_t encrypt_key_len,
 		const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
 		size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail)
@@ -1152,7 +1152,7 @@ int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
 
 	enum ovpn_cipher_alg alg = cipher_to_ovpn(cipher);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_NEW);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_KEY_NEW);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1176,7 +1176,7 @@ int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
 		if (nla_put(msg, OVPN_A_KEYDIR_CIPHER_KEY, (int)encrypt_key_len,
 			    encrypt_key) < 0)
 			goto err;
-		if (nla_put(msg, OVPN_A_KEYDIR_NONCE_TAIL, DCO_NONCE_TAIL_SIZE,
+		if (nla_put(msg, OVPN_A_KEYDIR_NONCE_TAIL, LDCO_NONCE_TAIL_SIZE,
 			    encrypt_nonce_tail) < 0)
 			goto err;
 	}
@@ -1190,26 +1190,26 @@ int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
 		if (nla_put(msg, OVPN_A_KEYDIR_CIPHER_KEY, (int)decrypt_key_len,
 			    decrypt_key) < 0)
 			goto err;
-		if (nla_put(msg, OVPN_A_KEYDIR_NONCE_TAIL, DCO_NONCE_TAIL_SIZE,
+		if (nla_put(msg, OVPN_A_KEYDIR_NONCE_TAIL, LDCO_NONCE_TAIL_SIZE,
 			    decrypt_nonce_tail) < 0)
 			goto err;
 	}
 	nla_nest_end(msg, dec);
 
 	nla_nest_end(msg, kconf);
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_swap_keys(dco_context_t *dco, uint32_t peer_id)
+int ldco_swap_keys(ldco_context_t *dco, uint32_t peer_id)
 {
 	if (dco->udco)
 		return udco_swap_keys(dco, peer_id);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_SWAP);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_KEY_SWAP);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1222,19 +1222,19 @@ int dco_swap_keys(dco_context_t *dco, uint32_t peer_id)
 		goto err;
 	nla_nest_end(msg, kconf);
 
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot)
+int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot)
 {
 	if (dco->udco)
 		return udco_del_key(dco, peer_id, slot);
 
-	struct nl_msg *msg = dco_nlmsg_create(dco, OVPN_CMD_KEY_DEL);
+	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_KEY_DEL);
 
 	if (!msg)
 		return -ENOMEM;
@@ -1248,14 +1248,14 @@ int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot)
 		goto err;
 	nla_nest_end(msg, kconf);
 
-	return dco_nl_msg_send(dco, msg, __func__);
+	return ldco_nl_msg_send(dco, msg, __func__);
 
 err:
 	nlmsg_free(msg);
 	return -EMSGSIZE;
 }
 
-int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
+int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	   const struct sockaddr *src, socklen_t srclen)
 {
 	if (!dco->udco)
@@ -1263,7 +1263,7 @@ int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
 }
 
-int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen)
 {
@@ -1278,7 +1278,7 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
 	return -EINVAL;
 }
 
-int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 		      const void *local, const void *peer)
 {
 	if (!dco->udco)
@@ -1290,9 +1290,9 @@ int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
 /* Introspection                                                        */
 /* ------------------------------------------------------------------ */
 
-int dco_is_available(void)
+int ldco_is_available(void)
 {
-	if (dco_backend_userspace())
+	if (ldco_backend_userspace())
 		return 1; /* no kernel module needed */
 
 	struct nl_sock *sock = nl_socket_alloc();
@@ -1310,9 +1310,9 @@ int dco_is_available(void)
 	return ret;
 }
 
-const char *dco_get_version(void)
+const char *ldco_get_version(void)
 {
-	if (dco_backend_userspace())
+	if (ldco_backend_userspace())
 		return "userspace";
 
 	static char buf[256];

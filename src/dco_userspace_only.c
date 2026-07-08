@@ -19,12 +19,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "dco_private.h"
+#include "ldco_private.h"
 
-dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
-		       const struct dco_callbacks *cbs, void *user_data)
+ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
+		       const struct ldco_callbacks *cbs, void *user_data)
 {
-	struct dco_context *dco = calloc(1, sizeof(*dco));
+	struct ldco_context *dco = calloc(1, sizeof(*dco));
 	int ret;
 
 	if (!dco)
@@ -43,7 +43,7 @@ dco_context_t *dco_new(const char *ifname, dco_mode_t mode,
 	return dco;
 }
 
-void dco_free(dco_context_t *dco)
+void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
@@ -51,23 +51,23 @@ void dco_free(dco_context_t *dco)
 	free(dco);
 }
 
-int dco_get_fd(dco_context_t *dco)
+int ldco_get_fd(ldco_context_t *dco)
 {
 	return udco_get_fd(dco);
 }
 
-int dco_process_events(dco_context_t *dco)
+int ldco_process_events(ldco_context_t *dco)
 {
 	return udco_process_events(dco);
 }
 
-int dco_rx(dco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
+int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	   const struct sockaddr *src, socklen_t srclen)
 {
 	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
 }
 
-int dco_route_add(dco_context_t *dco, uint32_t peer_id,
+int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen)
 {
@@ -80,13 +80,13 @@ int dco_route_add(dco_context_t *dco, uint32_t peer_id,
 	return -EINVAL;
 }
 
-int dco_peer_set_snat(dco_context_t *dco, uint32_t peer_id, int family,
+int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 		      const void *local, const void *peer)
 {
 	return udco_peer_set_snat(dco, peer_id, family, local, peer);
 }
 
-int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
+int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		 uint32_t rx_id, int socket_fd, const struct sockaddr *local,
 		 const struct sockaddr *remote, const struct in_addr *vpn_ipv4,
 		 const struct in6_addr *vpn_ipv6)
@@ -96,7 +96,7 @@ int dco_new_peer(dco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 			     vpn_ipv4, vpn_ipv6);
 }
 
-int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
+int ldco_set_peer(ldco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 		 int keepalive_timeout, int mss)
 {
 	(void)mss;
@@ -104,23 +104,23 @@ int dco_set_peer(dco_context_t *dco, uint32_t peer_id, int keepalive_interval,
 			     keepalive_timeout);
 }
 
-int dco_del_peer(dco_context_t *dco, uint32_t peer_id)
+int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 {
 	return udco_del_peer(dco, peer_id);
 }
 
-int dco_get_peer_stats(dco_context_t *dco, uint32_t peer_id)
+int ldco_get_peer_stats(ldco_context_t *dco, uint32_t peer_id)
 {
 	return udco_get_peer_stats(dco, peer_id);
 }
 
-int dco_get_all_peer_stats(dco_context_t *dco)
+int ldco_get_all_peer_stats(ldco_context_t *dco)
 {
 	return udco_get_all_peer_stats(dco);
 }
 
-int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
-		dco_key_slot_t slot, dco_cipher_t cipher,
+int ldco_new_key(ldco_context_t *dco, uint32_t peer_id, int key_id,
+		ldco_key_slot_t slot, ldco_cipher_t cipher,
 		const uint8_t *encrypt_key, size_t encrypt_key_len,
 		const uint8_t *encrypt_nonce_tail, const uint8_t *decrypt_key,
 		size_t decrypt_key_len, const uint8_t *decrypt_nonce_tail)
@@ -130,22 +130,22 @@ int dco_new_key(dco_context_t *dco, uint32_t peer_id, int key_id,
 			    decrypt_key_len, decrypt_nonce_tail);
 }
 
-int dco_swap_keys(dco_context_t *dco, uint32_t peer_id)
+int ldco_swap_keys(ldco_context_t *dco, uint32_t peer_id)
 {
 	return udco_swap_keys(dco, peer_id);
 }
 
-int dco_del_key(dco_context_t *dco, uint32_t peer_id, dco_key_slot_t slot)
+int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot)
 {
 	return udco_del_key(dco, peer_id, slot);
 }
 
-int dco_is_available(void)
+int ldco_is_available(void)
 {
 	return 1; /* no kernel module needed */
 }
 
-const char *dco_get_version(void)
+const char *ldco_get_version(void)
 {
 	return "userspace";
 }
