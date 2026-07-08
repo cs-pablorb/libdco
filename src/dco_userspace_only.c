@@ -151,6 +151,12 @@ int ldco_is_available(void)
 	return 1; /* no kernel module needed */
 }
 
+int ldco_is_userspace(ldco_context_t *dco)
+{
+	(void)dco;
+	return 1; /* userspace-only build */
+}
+
 const char *ldco_get_version(void)
 {
 	return "userspace";

@@ -1318,6 +1318,11 @@ int ldco_is_available(void)
 	return ret;
 }
 
+int ldco_is_userspace(ldco_context_t *dco)
+{
+	return dco && dco->udco ? 1 : 0;
+}
+
 const char *ldco_get_version(void)
 {
 	if (ldco_backend_userspace())

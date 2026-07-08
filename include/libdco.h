@@ -479,6 +479,16 @@ int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot);
 int ldco_is_available(void);
 
 /**
+ * ldco_is_userspace - report whether the userspace (udco) backend is active
+ *
+ * @return  1 if this context runs the in-process userspace data plane,
+ *          0 for the kernel backend.  Lets a consumer choose the udco fast
+ *          path (ldco_rx_socket) only when data actually surfaces in
+ *          userspace.
+ */
+int ldco_is_userspace(ldco_context_t *dco);
+
+/**
  * ldco_get_version - return a string identifying the kernel module version
  *
  * For the in-tree ovpn module (Linux ≥ 6.16) returns the kernel release
