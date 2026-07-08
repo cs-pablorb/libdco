@@ -772,6 +772,75 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	return 0;
 }
 
+/*
+ * Batched socket drain + data/control demux (the userspace RX fast path).
+ * Reading the socket one datagram per event-loop wakeup is a real
+ * throughput limiter; batching with recvmmsg here keeps that hot loop
+ * identical and optimal across every consumer.  Data packets are decrypted
+ * and delivered to the tun in-library; the rare control packets are handed
+ * back to the caller.
+ */
+#define UDCO_RX_BATCH 16
+#define UDCO_RX_CAP 1024 /* max datagrams processed per call (fairness) */
+
+int udco_rx_socket(struct ldco_context *dco, int socket_fd,
+		   ldco_control_cb on_control, void *user_data)
+{
+	static uint8_t bufs[UDCO_RX_BATCH][UDCO_MAX_PKT];
+	static struct iovec iov[UDCO_RX_BATCH];
+	static struct mmsghdr msgs[UDCO_RX_BATCH];
+	static struct sockaddr_storage srcs[UDCO_RX_BATCH];
+	int total = 0;
+
+	while (total < UDCO_RX_CAP) {
+		for (int i = 0; i < UDCO_RX_BATCH; i++) {
+			iov[i].iov_base = bufs[i];
+			iov[i].iov_len = sizeof(bufs[i]);
+			memset(&msgs[i].msg_hdr, 0, sizeof(msgs[i].msg_hdr));
+			msgs[i].msg_hdr.msg_iov = &iov[i];
+			msgs[i].msg_hdr.msg_iovlen = 1;
+			msgs[i].msg_hdr.msg_name = &srcs[i];
+			msgs[i].msg_hdr.msg_namelen = sizeof(srcs[i]);
+		}
+
+		int n = recvmmsg(socket_fd, msgs, UDCO_RX_BATCH, MSG_DONTWAIT, NULL);
+
+		if (n < 0)
+			return (errno == EAGAIN || errno == EWOULDBLOCK) ? total
+									 : -errno;
+		if (n == 0)
+			break;
+
+		for (int i = 0; i < n; i++) {
+			uint8_t *pkt = bufs[i];
+			size_t len = msgs[i].msg_len;
+			struct sockaddr *src = (struct sockaddr *)&srcs[i];
+			socklen_t srclen = msgs[i].msg_hdr.msg_namelen;
+
+			if (len < 1)
+				continue;
+
+			/* data packet (first byte >> 3 is P_DATA_V2/V1) */
+			uint8_t opcode = pkt[0] >> 3;
+			if (opcode == UDCO_OP_DATA_V2 || opcode == 6) {
+				if (dco->udco)
+					udco_rx(dco, socket_fd, pkt, len, src,
+						srclen);
+				/* kernel backend: data never surfaces here */
+			} else if (on_control) {
+				on_control(socket_fd, pkt, len, src, srclen,
+					   user_data);
+			}
+		}
+
+		total += n;
+		if (n < UDCO_RX_BATCH)
+			break; /* socket drained */
+	}
+
+	return total;
+}
+
 /* ------------------------------------------------------------------ */
 /* Timers: keepalive TX + peer expiry                                   */
 /* ------------------------------------------------------------------ */

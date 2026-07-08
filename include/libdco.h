@@ -265,6 +265,38 @@ int ldco_process_events(ldco_context_t *dco);
 int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	   const struct sockaddr *src, socklen_t srclen);
 
+/**
+ * Control-packet callback for ldco_rx_socket().  Invoked for every datagram
+ * drained from the socket that is NOT a data packet (i.e. a control-channel
+ * packet the consumer must process itself).  @pkt is valid only for the
+ * duration of the call.
+ */
+typedef void (*ldco_control_cb)(int socket_fd, const uint8_t *pkt, size_t len,
+				const struct sockaddr *src, socklen_t srclen,
+				void *user_data);
+
+/**
+ * ldco_rx_socket - drain a socket, handling the data fast path internally
+ *
+ * Userspace backend fast path: instead of the consumer reading the socket
+ * one datagram at a time and calling ldco_rx() per packet, it calls this
+ * once when @socket_fd is readable.  libdco batch-drains the socket
+ * (recvmmsg), decrypts and delivers every data packet to the tun device
+ * itself, and invokes @on_control only for the (rare) control-channel
+ * packets, which the consumer still processes.  This keeps the hot receive
+ * loop identical and optimal across all userspace consumers.
+ *
+ * The consumer keeps ownership of its event loop: it decides when the
+ * socket is readable and still handles the control channel (TLS, etc.).
+ * On the kernel backend data packets never surface here, so every drained
+ * packet is delivered to @on_control.
+ *
+ * @return  number of datagrams processed, or negative errno on a fatal
+ *          socket error
+ */
+int ldco_rx_socket(ldco_context_t *dco, int socket_fd,
+		   ldco_control_cb on_control, void *user_data);
+
 /* ------------------------------------------------------------------ */
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */

@@ -1263,6 +1263,14 @@ int ldco_rx(ldco_context_t *dco, int socket_fd, const uint8_t *pkt, size_t len,
 	return udco_rx(dco, socket_fd, pkt, len, src, srclen);
 }
 
+int ldco_rx_socket(ldco_context_t *dco, int socket_fd,
+		   ldco_control_cb on_control, void *user_data)
+{
+	/* udco_rx_socket also handles the kernel backend: with no udco engine
+	 * every drained datagram is a control packet and goes to on_control */
+	return udco_rx_socket(dco, socket_fd, on_control, user_data);
+}
+
 int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen)
