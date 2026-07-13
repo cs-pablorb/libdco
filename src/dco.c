@@ -548,9 +548,15 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix)
 			prefix);
 		break;
 	default:
+		/* This path carries a kernel errno (nl_cb_error stored the
+		 * netlink reply's err->error), so stringify with strerror()
+		 * — NOT nl_geterror(), which maps libnl NLE_* codes and would
+		 * mis-report a kernel errno (e.g. -ENOSPC as the NLE_PERM
+		 * text "Operation not permitted").
+		 */
 		if (ret)
 			fprintf(stderr, "libdco %s: netlink error %d: %s\n",
-				prefix, ret, nl_geterror(-ret));
+				prefix, ret, strerror(-ret));
 		break;
 	}
 	return ret;
