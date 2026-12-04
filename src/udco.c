@@ -197,6 +197,15 @@ static void put_be16(uint8_t *p, uint16_t v)
 	p[1] = (uint8_t)v;
 }
 
+/* Seconds since boot, suspend included; immune to wall-clock steps */
+static time_t now_sec(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_BOOTTIME, &ts);
+	return ts.tv_sec;
+}
+
 static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
 {
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
@@ -503,7 +512,7 @@ static int udco_peer_tx(struct ldco_context *dco, struct udco_peer *p,
 			return -errno;
 	}
 
-	p->last_tx = time(NULL);
+	p->last_tx = now_sec();
 	p->stats.link_tx_packets++;
 	p->stats.link_tx_bytes += (uint64_t)outlen;
 	return 0;
@@ -723,7 +732,7 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 		return -EEXIST;
 
 	/* any authenticated packet refreshes the keepalive deadline */
-	p->last_rx = time(NULL);
+	p->last_rx = now_sec();
 	p->stats.link_rx_packets++;
 	p->stats.link_rx_bytes += len;
 
@@ -848,7 +857,7 @@ int udco_rx_socket(struct ldco_context *dco, int socket_fd,
 static void udco_timer_tick(struct ldco_context *dco)
 {
 	struct udco *u = dco->udco;
-	time_t now = time(NULL);
+	time_t now = now_sec();
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
 		struct udco_peer *p = &u->peers[i];
@@ -986,7 +995,7 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		p->vpn6 = *vpn_ipv6;
 		p->has_vpn6 = true;
 	}
-	p->last_tx = p->last_rx = time(NULL);
+	p->last_tx = p->last_rx = now_sec();
 	p->used = true;
 	return 0;
 }
