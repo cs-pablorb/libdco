@@ -224,14 +224,15 @@ static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 
 	*ret = err->error;
 
+	/* Skip, not stop: stopping turns the errno into an NLE_* code */
 	if (!(nlh->nlmsg_flags & NLM_F_ACK_TLVS))
-		return NL_STOP;
+		return NL_SKIP;
 
 	if (!(nlh->nlmsg_flags & NLM_F_CAPPED))
 		ack_len += err->msg.nlmsg_len - (int)sizeof(*nlh);
 
 	if (len <= ack_len)
-		return NL_STOP;
+		return NL_SKIP;
 
 	struct nlattr *attrs = (void *)((unsigned char *)nlh + ack_len);
 	struct nlattr *tb[_DCO_NLMSGERR_ATTR_MAX + 1];
@@ -251,7 +252,7 @@ static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 		fprintf(stderr, "libdco: missing required nesting type %u\n",
 			nla_get_u32(tb[_DCO_NLMSGERR_ATTR_MISS_NEST]));
 
-	return NL_STOP;
+	return NL_SKIP;
 }
 
 /* ------------------------------------------------------------------ */
@@ -539,14 +540,6 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix)
 		/* non-blocking and nothing to read; not an error */
 		ret = 0;
 		break;
-	case -NLE_NODEV:
-		fprintf(stderr, "libdco %s: ovpn device gone\n", prefix);
-		break;
-	case -NLE_OBJ_NOTFOUND:
-		fprintf(stderr,
-			"libdco %s: object not found (ovpn module unloaded?)\n",
-			prefix);
-		break;
 	default:
 		/* This path carries a kernel errno (nl_cb_error stored the
 		 * netlink reply's err->error), so stringify with strerror()
@@ -642,6 +635,8 @@ int ldco_nl_msg_send(struct ldco_context *dco, struct nl_msg *msg,
 	}
 
 	ret = dco->status;
+	if (ret < 0)
+		fprintf(stderr, "libdco %s: %s\n", prefix, strerror(-ret));
 	/* dispatch any notifications collected alongside the reply */
 	ldco_drain_pending(dco);
 	return ret;
@@ -657,7 +652,7 @@ static int ovpn_get_mcast_id(struct ldco_context *dco)
 
 	dco->ctrlid = genl_ctrl_resolve(dco->nl_sock, "nlctrl");
 	if (dco->ctrlid < 0)
-		return dco->ctrlid;
+		return -ENOENT;
 
 	struct nl_msg *msg = nlmsg_alloc();
 
@@ -796,7 +791,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	ret = ovpn_get_mcast_id(dco);
 	if (ret < 0) {
 		fprintf(stderr, "libdco: cannot get peers mcast group: %s\n",
-			nl_geterror(ret));
+			strerror(-ret));
 		goto err_iface;
 	}
 
