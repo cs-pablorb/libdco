@@ -86,7 +86,11 @@ struct ldco_callbacks {
 	void (*peer_del)(uint32_t peer_id, ldco_del_peer_reason_t reason,
 			 void *user_data);
 
-	/** Peer's remote endpoint changed (UDP roaming / NAT rebinding) */
+	/**
+	 * Peer's remote endpoint changed (UDP roaming / NAT rebinding).
+	 * The userspace backend reports the source as seen on the socket
+	 * (IPv4-mapped on a dual-stack socket), up to 1s after the change.
+	 */
 	void (*peer_float)(uint32_t peer_id, const struct sockaddr *addr,
 			   socklen_t addrlen, void *user_data);
 

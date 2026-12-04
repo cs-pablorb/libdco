@@ -113,6 +113,7 @@ struct udco_peer {
 	bool is_tcp; /* TCP stream peer: TX via cbs.data_tx, not sendto() */
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
+	bool float_pending; /* remote changed, not yet reported */
 
 	bool has_vpn4, has_vpn6;
 	struct in_addr vpn4;
@@ -212,6 +213,66 @@ static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
 		if (u->peers[i].used && u->peers[i].peer_id == peer_id)
 			return &u->peers[i];
 	return NULL;
+}
+
+/* IP bytes and port of @sa; an IPv4-mapped IPv6 address counts as IPv4 */
+static int sockaddr_ip(const struct sockaddr *sa, const uint8_t **ip,
+		       in_port_t *port)
+{
+	if (sa->sa_family == AF_INET) {
+		const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+
+		*ip = (const uint8_t *)&s4->sin_addr;
+		*port = s4->sin_port;
+		return 4;
+	}
+	if (sa->sa_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+
+		*port = s6->sin6_port;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			*ip = s6->sin6_addr.s6_addr + 12;
+			return 4;
+		}
+		*ip = s6->sin6_addr.s6_addr;
+		return 16;
+	}
+	return 0;
+}
+
+static bool sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b)
+{
+	const uint8_t *aip, *bip;
+	in_port_t aport, bport;
+	int alen = sockaddr_ip(a, &aip, &aport);
+	int blen = sockaddr_ip(b, &bip, &bport);
+
+	return alen && alen == blen && aport == bport &&
+	       memcmp(aip, bip, (size_t)alen) == 0;
+}
+
+/* Follow a UDP peer to the source of an authenticated packet */
+static void peer_update_remote(struct udco_peer *p, const struct sockaddr *src,
+			       socklen_t srclen)
+{
+	socklen_t len;
+
+	if (p->is_tcp || !src)
+		return;
+	if (src->sa_family == AF_INET)
+		len = sizeof(struct sockaddr_in);
+	else if (src->sa_family == AF_INET6)
+		len = sizeof(struct sockaddr_in6);
+	else
+		return;
+	if (srclen < len ||
+	    sockaddr_equal((const struct sockaddr *)&p->remote, src))
+		return;
+
+	memset(&p->remote, 0, sizeof(p->remote));
+	memcpy(&p->remote, src, len);
+	p->remote_len = len;
+	p->float_pending = true;
 }
 
 static int peer_count(struct udco *u)
@@ -652,9 +713,6 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	uint8_t iv[UDCO_NONCE_SIZE];
 	int outl = 0, finl = 0;
 
-	(void)src;
-	(void)srclen;
-
 	if (len < UDCO_HDR_SIZE || len - UDCO_HDR_SIZE > sizeof(plain))
 		return -EINVAL;
 
@@ -720,6 +778,9 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 
 	/* any authenticated packet refreshes the keepalive deadline */
 	p->last_rx = now_sec();
+	/* TX goes out of the peer's socket: ignore sources seen on another */
+	if (socket_fd == p->sockfd)
+		peer_update_remote(p, src, srclen);
 	p->stats.link_rx_packets++;
 	p->stats.link_rx_bytes += len;
 
@@ -868,6 +929,23 @@ static void udco_timer_tick(struct ldco_context *dco)
 						  LDCO_DEL_PEER_REASON_EXPIRED,
 						  dco->user_data);
 			continue;
+		}
+
+		/* Reported here, as callbacks only fire from event
+		 * processing and RX runs outside it.
+		 */
+		if (p->float_pending) {
+			struct sockaddr_storage addr = p->remote;
+			socklen_t addrlen = p->remote_len;
+
+			p->float_pending = false;
+			if (dco->cbs.peer_float) {
+				dco->cbs.peer_float(p->peer_id,
+						    (struct sockaddr *)&addr,
+						    addrlen, dco->user_data);
+				if (!p->used)
+					continue;
+			}
 		}
 
 		/* Fired from the timer so the callback may rekey or delete
