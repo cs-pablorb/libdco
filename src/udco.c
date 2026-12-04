@@ -452,24 +452,11 @@ static int udco_peer_tx(struct ldco_context *dco, struct udco_peer *p,
 	if (!k->valid || plen > UDCO_MAX_PKT)
 		return -EINVAL;
 
-	uint32_t pktid = ++k->tx_pktid;
-
-	if (pktid == 0) {
-		/* 32-bit id space exhausted: the key is dead */
-		k->tx_pktid--;
-		if (!k->swap_notified && dco->cbs.key_swap_needed) {
-			k->swap_notified = true;
-			dco->cbs.key_swap_needed(p->peer_id, k->key_id,
-						 dco->user_data);
-		}
+	/* 32-bit id space exhausted: the key is dead */
+	if (k->tx_pktid == UINT32_MAX)
 		return -ERANGE;
-	}
-	if (pktid >= UDCO_PKTID_WARN && !k->swap_notified &&
-	    dco->cbs.key_swap_needed) {
-		k->swap_notified = true;
-		dco->cbs.key_swap_needed(p->peer_id, k->key_id,
-					 dco->user_data);
-	}
+
+	uint32_t pktid = ++k->tx_pktid;
 
 	/* header: op word + packet id; AAD covers exactly these 8 bytes */
 	put_be32(out, ((uint32_t)UDCO_OP_DATA_V2 << 27) |
@@ -881,6 +868,20 @@ static void udco_timer_tick(struct ldco_context *dco)
 						  LDCO_DEL_PEER_REASON_EXPIRED,
 						  dco->user_data);
 			continue;
+		}
+
+		/* Fired from the timer so the callback may rekey or delete
+		 * the peer.
+		 */
+		struct udco_key *k = &p->keys[LDCO_KEY_SLOT_PRIMARY];
+
+		if (k->valid && k->tx_pktid >= UDCO_PKTID_WARN &&
+		    !k->swap_notified && dco->cbs.key_swap_needed) {
+			k->swap_notified = true;
+			dco->cbs.key_swap_needed(p->peer_id, k->key_id,
+						 dco->user_data);
+			if (!p->used)
+				continue;
 		}
 
 		if (p->keepalive_interval > 0 &&
