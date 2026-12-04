@@ -695,6 +695,11 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 {
 	int ret;
 
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
+		errno = EINVAL;
+		return NULL;
+	}
+
 	if (ldco_backend_userspace()) {
 		struct ldco_context *dco = calloc(1, sizeof(*dco));
 

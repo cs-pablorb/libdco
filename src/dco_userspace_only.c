@@ -24,9 +24,15 @@
 ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		       const struct ldco_callbacks *cbs, void *user_data)
 {
-	struct ldco_context *dco = calloc(1, sizeof(*dco));
+	struct ldco_context *dco;
 	int ret;
 
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
+		errno = EINVAL;
+		return NULL;
+	}
+
+	dco = calloc(1, sizeof(*dco));
 	if (!dco)
 		return NULL;
 	strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
