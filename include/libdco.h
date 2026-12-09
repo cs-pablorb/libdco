@@ -335,6 +335,7 @@ int ldco_userspace_tx(const uint8_t *pkt, size_t len);
  * @user_data  opaque pointer forwarded verbatim to every callback
  *
  * @return  allocated handle on success; NULL on failure with errno set
+ *          (EIO when the userspace backend cannot draw a random seed)
  */
 ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		       const struct ldco_callbacks *cbs, void *user_data);
