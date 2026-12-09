@@ -817,7 +817,8 @@ const struct ldco_wire_host *ldco_wire_host(void);
  * waiting up to a second.
  *
  * @return  0 on success, negative errno on failure (-EINVAL for a socket
- *          of another context, a listener, or a missing or extra @remote;
+ *          of another context, a listener, or a missing or extra @remote,
+ *          and on the userspace backend for a @tx_id or @rx_id past 24 bits;
  *          on a TCP connection, -ENOTCONN when it is not up or is gone,
  *          -EBUSY when it already carries a peer, -ETIMEDOUT when its
  *          send queue could not be sent; -EOPNOTSUPP when @rx_id is not

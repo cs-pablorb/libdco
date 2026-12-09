@@ -1001,6 +1001,11 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	struct udco_peer *p = NULL;
 	int socket_fd = sock->fd;
 
+	/* the DATA_V2 header carries 24 bits: a larger id could not be
+	 * matched on RX, nor stamped as given on TX
+	 */
+	if (tx_id > 0xFFFFFF || rx_id > 0xFFFFFF)
+		return -EINVAL;
 	if (peer_by_id(u, peer_id))
 		return -EEXIST;
 
