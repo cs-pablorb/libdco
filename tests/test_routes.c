@@ -22,7 +22,7 @@
 
 #include "libdco.h"
 
-#define MAX_ROUTES 256 /* the userspace backend's table */
+#define MAX_ROUTES (1 << 20) /* the userspace backend's table, grown to its limit */
 
 static int failures;
 
@@ -138,15 +138,15 @@ static void test_slot_reuse(void)
 	int i;
 
 	for (i = 0; i < MAX_ROUTES; i++) {
-		a.s_addr = htonl(0x0A000000u | (uint32_t)i << 8);
-		if (ldco_route_add(dco, 1, &a, NULL, 24))
+		a.s_addr = htonl(0x0A000000u + (uint32_t)i);
+		if (ldco_route_add(dco, 1, &a, NULL, 32))
 			break;
 	}
 	CHECK(i == MAX_ROUTES);
 	a.s_addr = htonl(0x0B000000u);
 	CHECK(ldco_route_add(dco, 2, &a, NULL, 24) == -ENOSPC);
-	a.s_addr = htonl(0x0A000500u);
-	CHECK(ldco_route_del(dco, 1, &a, NULL, 24) == 0);
+	a.s_addr = htonl(0x0A000005u);
+	CHECK(ldco_route_del(dco, 1, &a, NULL, 32) == 0);
 	a.s_addr = htonl(0x0B000000u);
 	CHECK(ldco_route_add(dco, 2, &a, NULL, 24) == 0);
 	/* deleting a peer frees its slots too */
