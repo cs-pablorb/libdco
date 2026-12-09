@@ -55,7 +55,9 @@ owns the sockets, hands every received data packet to libdco: either one at a
 time with `ldco_rx()`, or by letting `ldco_rx_socket()` drain a readable
 socket in batches and return only the control packets.
 
-udco currently supports AES-GCM keys and up to 32 peers per interface.
+udco currently supports AES-GCM keys and up to 65536 peers per interface
+(the build-time `UDCO_MAX_PEERS`, at most 1048576); its tables grow with the
+peers actually configured.
 
 ## Usage
 
