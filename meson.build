@@ -179,6 +179,15 @@ else
       dependencies        : [dependency('threads')],
       build_by_default    : false)
     test('packet-io', test_packet_io, timeout : 60)
+
+    test_peers = executable('test-peers',
+      sources             : ['tests/test_peers.c'],
+      include_directories : inc,
+      link_with           : libdco,
+      dependencies        : crypto_deps,
+      c_args              : c_args,
+      build_by_default    : false)
+    test('peers', test_peers, timeout : 120)
 endif
 
 # Optional: a minimal example / smoke-test binary (not installed)
