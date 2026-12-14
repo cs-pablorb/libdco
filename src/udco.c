@@ -1314,6 +1314,13 @@ int ldco_userspace_attach_tun_fd(int fd)
 	return 0;
 }
 
+/* stop the tun queue instead of tail-dropping when the ring is full
+ * (Linux 7.3+, ignored by older kernels)
+ */
+#ifndef IFF_BACKPRESSURE
+#define IFF_BACKPRESSURE 0x0080
+#endif
+
 static int tun_open(const char *ifname)
 {
 	struct ifreq ifr;
@@ -1323,7 +1330,7 @@ static int tun_open(const char *ifname)
 		return -errno;
 
 	memset(&ifr, 0, sizeof(ifr));
-	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+	ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_BACKPRESSURE;
 	strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
 	if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
 		int err = -errno;
