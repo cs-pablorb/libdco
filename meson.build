@@ -41,7 +41,9 @@ else
     endif
 
     sources = ['src/dco.c', 'src/udco.c', 'src/socket.c']
-    deps     = [libnl, libnl_genl] + crypto_deps
+    # 64-bit atomics need libatomic on some 32-bit targets
+    deps     = [libnl, libnl_genl, dependency('threads'),
+                cc.find_library('atomic', required : false)] + crypto_deps
     lib_args = {}
 endif
 
