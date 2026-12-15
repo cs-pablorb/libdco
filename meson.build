@@ -85,6 +85,15 @@ else
       link_with           : libdco,
       build_by_default    : false)
     test('sockets', test_sockets, timeout : 60)
+
+    # Includes udco.c to reach its static helpers
+    test_inflight = executable('test-udco-inflight',
+      sources             : ['tests/test_udco_inflight.c', 'src/dco.c',
+                             'src/socket.c'],
+      include_directories : inc,
+      dependencies        : deps,
+      build_by_default    : false)
+    test('udco-inflight', test_inflight, timeout : 60)
 endif
 
 # Optional: a minimal example / smoke-test binary (not installed)

@@ -105,9 +105,12 @@
  * batches of one peer the workers can crypt at once.
  */
 #define UDCO_SEQ_MAX 64
+/* Packets queued or in crypto per direction, across every peer.  Bounds
+ * memory however many peers are busy (each peer alone may hold
+ * UDCO_SEQ_MAX * UDCO_BATCH), at about 33 MiB per direction.
+ */
+#define UDCO_INFLIGHT_MAX 8192
 #define UDCO_MAX_WORKERS 64
-/* Datagrams one sendmmsg() carries */
-#define UDCO_SEND_CHUNK 64
 
 /* Ask for a rekey once the 32-bit packet-id space gets low.  (The kernel
  * only notifies on outright exhaustion; warning early is strictly safer
@@ -173,6 +176,7 @@ struct udco_batch {
 	bool keepalive; /* TX: the keepalive message, not tun traffic */
 	atomic_bool done; /* crypto finished */
 	int n;
+	int charged; /* packets counted against UDCO_INFLIGHT_MAX */
 	struct udco_pkt *pkts[UDCO_BATCH];
 };
 
@@ -291,13 +295,15 @@ struct udco {
 	struct udco_pkt *free_pkts;
 	int n_free_pkts;
 	struct udco_batch *free_batches;
+	int inflight[2]; /* [tx]: packets in submitted batches */
+	pthread_cond_t inflight_space; /* the tun reader waits on [1] */
 
 	/* Sent TCP batches, for the event loop to queue on their connection */
 	pthread_mutex_t tcp_lock;
 	struct udco_batch *tcp_head, *tcp_tail;
 
 	/* Event loop only: RX batches being filled, and spare packets */
-	struct udco_batch *rx_open[UDCO_MAX_PEERS];
+	struct udco_batch *rx_open[UDCO_BATCH];
 	int n_rx_open;
 	struct udco_pkt *rx_spare;
 
@@ -912,6 +918,7 @@ static struct udco_batch *batch_new(struct udco *u, struct udco_peer *p,
 	b->keepalive = false;
 	atomic_init(&b->done, false);
 	b->n = 0;
+	b->charged = 0;
 	return b;
 }
 
@@ -921,9 +928,37 @@ static void batch_free(struct udco *u, struct udco_batch *b)
 	peer_put(b->peer);
 	key_put(b->key);
 	pthread_mutex_lock(&u->pool_lock);
+	if (b->charged) {
+		u->inflight[b->tx] -= b->charged;
+		if (b->tx)
+			pthread_cond_signal(&u->inflight_space);
+	}
 	b->next = u->free_batches;
 	u->free_batches = b;
 	pthread_mutex_unlock(&u->pool_lock);
+}
+
+/*
+ * Count @b against its direction's UDCO_INFLIGHT_MAX.  With @wait, block
+ * until it fits or the engine stops; false means drop it.
+ */
+static bool inflight_charge(struct udco *u, struct udco_batch *b, bool wait)
+{
+	int *n = &u->inflight[b->tx];
+	bool ok;
+
+	pthread_mutex_lock(&u->pool_lock);
+	/* an empty budget always takes a batch, so a waiter cannot stall */
+	while (wait && *n && *n + b->n > UDCO_INFLIGHT_MAX &&
+	       !atomic_load(&u->stopping))
+		pthread_cond_wait(&u->inflight_space, &u->pool_lock);
+	ok = !*n || *n + b->n <= UDCO_INFLIGHT_MAX;
+	if (ok) {
+		*n += b->n;
+		b->charged = b->n;
+	}
+	pthread_mutex_unlock(&u->pool_lock);
+	return ok;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1041,8 +1076,9 @@ static void batch_decrypt(struct udco_batch *b, int w)
 static void seq_send(struct udco *u, struct udco_peer *p,
 		     struct udco_batch *list)
 {
-	struct mmsghdr msgs[UDCO_SEND_CHUNK];
-	struct iovec iov[UDCO_SEND_CHUNK];
+	/* one sendmmsg() per batch */
+	struct mmsghdr msgs[UDCO_BATCH];
+	struct iovec iov[UDCO_BATCH];
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 	struct udco_batch *b, *next;
@@ -1324,6 +1360,10 @@ static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 	struct udco_peer *p = b->peer;
 	struct udco_seq *q = &p->txq;
 
+	if (!inflight_charge(u, b, wait)) {
+		batch_free(u, b);
+		return;
+	}
 	pthread_mutex_lock(&q->lock);
 	while (wait && q->count + p->tcp_pending >= UDCO_SEQ_MAX &&
 	       !atomic_load(&p->dead) && !atomic_load(&u->stopping))
@@ -1356,12 +1396,18 @@ static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 	cq_push(u, b);
 }
 
-/* Queue RX batch @b; dropped if its peer is gone or too far behind */
+/* Queue RX batch @b; dropped if its peer is gone, too far behind, or the
+ * engine holds UDCO_INFLIGHT_MAX received packets
+ */
 static void rx_submit(struct udco *u, struct udco_batch *b)
 {
 	struct udco_peer *p = b->peer;
 	struct udco_seq *q = &p->rxq;
 
+	if (!inflight_charge(u, b, false)) {
+		batch_free(u, b);
+		return;
+	}
 	pthread_mutex_lock(&q->lock);
 	if (atomic_load(&p->dead) || q->count >= UDCO_SEQ_MAX) {
 		pthread_mutex_unlock(&q->lock);
@@ -1389,7 +1435,8 @@ static void rx_submit(struct udco *u, struct udco_batch *b)
  */
 static void tx_stage(struct udco *u, struct udco_pkt **pkts, int n)
 {
-	struct udco_batch *open[UDCO_MAX_PEERS];
+	/* one batch per peer, so at most one per packet */
+	struct udco_batch *open[UDCO_BATCH];
 	int nopen = 0;
 
 	pthread_rwlock_rdlock(&u->lock);
@@ -1581,8 +1628,8 @@ static int rx_stage(struct udco *u, int socket_fd, const uint8_t *pkt,
 		break;
 	}
 	if (!b) {
-		/* full only when a callback replaced peers mid-pass */
-		if (u->n_rx_open == UDCO_MAX_PEERS)
+		/* more peers in this pass than slots: submit one early */
+		if (u->n_rx_open == UDCO_BATCH)
 			rx_close(u, 0);
 		b = batch_new(u, p, k, false);
 		if (!b)
@@ -2432,6 +2479,7 @@ int udco_init(struct ldco_context *dco)
 	pthread_mutex_init(&u->cq_lock, NULL);
 	pthread_cond_init(&u->cq_cond, NULL);
 	pthread_mutex_init(&u->pool_lock, NULL);
+	pthread_cond_init(&u->inflight_space, NULL);
 	pthread_mutex_init(&u->tcp_lock, NULL);
 	u->locks_ready = true;
 
@@ -2525,6 +2573,10 @@ void udco_stop(struct ldco_context *dco)
 	pthread_rwlock_unlock(&u->lock);
 
 	atomic_store(&u->stopping, true);
+	/* the tun reader may wait for TCP batches only this thread frees */
+	pthread_mutex_lock(&u->pool_lock);
+	pthread_cond_broadcast(&u->inflight_space);
+	pthread_mutex_unlock(&u->pool_lock);
 	if (u->tun_started) {
 		wake_tun_reader(u);
 		pthread_join(u->tun_thread, NULL);
@@ -2569,6 +2621,7 @@ void udco_free(struct ldco_context *dco)
 		pthread_mutex_destroy(&u->cq_lock);
 		pthread_cond_destroy(&u->cq_cond);
 		pthread_mutex_destroy(&u->pool_lock);
+		pthread_cond_destroy(&u->inflight_space);
 		pthread_mutex_destroy(&u->tcp_lock);
 	}
 
