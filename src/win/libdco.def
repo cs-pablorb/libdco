@@ -23,6 +23,7 @@ EXPORTS
 	ldco_peer_set_snat
 	ldco_process_events
 	ldco_route_add
+	ldco_route_del
 	ldco_set_peer
 	ldco_socket_close
 	ldco_socket_family

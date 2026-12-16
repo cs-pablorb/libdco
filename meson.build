@@ -83,6 +83,12 @@ else
       link_with           : libdco,
       build_by_default    : false)
     test('sockets', test_sockets, timeout : 60)
+    test_routes = executable('test-routes',
+      sources             : ['tests/test_routes.c'],
+      include_directories : inc,
+      link_with           : libdco,
+      build_by_default    : false)
+    test('routes', test_routes, timeout : 60)
 endif
 
 # Optional: a minimal example / smoke-test binary (not installed)

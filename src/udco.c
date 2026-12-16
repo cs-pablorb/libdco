@@ -1101,21 +1101,18 @@ int udco_del_peer(struct ldco_context *dco, uint32_t peer_id)
 	return 0;
 }
 
-int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
-		   const uint8_t *addr, int prefixlen)
+/* @addr masked to @prefixlen into @net; -EINVAL for a bad family or
+ * prefix
+ */
+static int route_net(int family, const uint8_t *addr, int prefixlen,
+		     uint8_t net[16])
 {
-	struct udco *u = dco->udco;
 	int alen = family == AF_INET ? 4 : 16;
-	uint8_t net[16] = { 0 };
-	int free_slot = -1;
 
-	if (!peer_by_id(u, peer_id))
-		return -ENOENT;
 	if ((family != AF_INET && family != AF_INET6) || prefixlen < 0 ||
 	    prefixlen > alen * 8)
 		return -EINVAL;
-
-	/* store the address masked to the prefix */
+	memset(net, 0, 16);
 	memcpy(net, addr, alen);
 	int full = prefixlen / 8, rem = prefixlen % 8;
 
@@ -1123,14 +1120,35 @@ int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 		net[full++] &= (uint8_t)(0xFF << (8 - rem));
 	for (int i = full; i < alen; i++)
 		net[i] = 0;
+	return 0;
+}
+
+static bool route_is(const struct udco_route *r, int family,
+		     const uint8_t *net, int prefixlen)
+{
+	return r->used && r->family == family && r->prefixlen == prefixlen &&
+	       memcmp(r->addr, net, family == AF_INET ? 4 : 16) == 0;
+}
+
+int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
+		   const uint8_t *addr, int prefixlen)
+{
+	struct udco *u = dco->udco;
+	int alen = family == AF_INET ? 4 : 16;
+	uint8_t net[16];
+	int free_slot = -1, ret;
+
+	if (!peer_by_id(u, peer_id))
+		return -ENOENT;
+	ret = route_net(family, addr, prefixlen, net);
+	if (ret)
+		return ret;
 
 	/* replace an existing identical prefix, else take a free slot */
 	for (int i = 0; i < UDCO_MAX_ROUTES; i++) {
 		struct udco_route *r = &u->routes[i];
 
-		if (r->used && r->family == family &&
-		    r->prefixlen == prefixlen &&
-		    memcmp(r->addr, net, alen) == 0) {
+		if (route_is(r, family, net, prefixlen)) {
 			r->peer_id = peer_id;
 			return 0;
 		}
@@ -1148,6 +1166,28 @@ int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 	r->prefixlen = (uint8_t)prefixlen;
 	r->peer_id = peer_id;
 	return 0;
+}
+
+int udco_route_del(struct ldco_context *dco, uint32_t peer_id, int family,
+		   const uint8_t *addr, int prefixlen)
+{
+	struct udco *u = dco->udco;
+	uint8_t net[16];
+	int ret = route_net(family, addr, prefixlen, net);
+
+	if (ret)
+		return ret;
+	/* only @peer_id's: the prefix may serve another peer by now */
+	for (int i = 0; i < UDCO_MAX_ROUTES; i++) {
+		struct udco_route *r = &u->routes[i];
+
+		if (route_is(r, family, net, prefixlen) &&
+		    r->peer_id == peer_id) {
+			r->used = false;
+			return 0;
+		}
+	}
+	return -ENOENT;
 }
 
 int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,

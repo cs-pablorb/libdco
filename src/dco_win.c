@@ -1135,26 +1135,51 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 	return ret;
 }
 
-int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
-		   const struct in_addr *dst4, const struct in6_addr *dst6,
-		   int prefixlen)
+/* The driver's iroute request for @dst4/@dst6 of @peer_id into @r, -EINVAL
+ * when the arguments are bad
+ */
+static int iroute_of(ldco_context_t *dco, uint32_t peer_id,
+		     const struct in_addr *dst4, const struct in6_addr *dst6,
+		     int prefixlen, OVPN_MP_IROUTE *r)
 {
-	OVPN_MP_IROUTE r = { 0 };
-
 	if (!dco || (!dst4 == !dst6))
 		return -EINVAL;
 	if (prefixlen < 0 || prefixlen > (dst4 ? 32 : 128))
 		return -EINVAL;
-
+	memset(r, 0, sizeof(*r));
 	if (dst4) {
-		r.Addr.Addr4 = *dst4;
+		r->Addr.Addr4 = *dst4;
 	} else {
-		r.Addr.Addr6 = *dst6;
-		r.IPv6 = 1;
+		r->Addr.Addr6 = *dst6;
+		r->IPv6 = 1;
 	}
-	r.Netbits = prefixlen;
-	r.PeerId = (int)peer_id;
+	r->Netbits = prefixlen;
+	r->PeerId = (int)peer_id;
+	return 0;
+}
+
+int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
+		   const struct in_addr *dst4, const struct in6_addr *dst6,
+		   int prefixlen)
+{
+	OVPN_MP_IROUTE r;
+	int ret = iroute_of(dco, peer_id, dst4, dst6, prefixlen, &r);
+
+	if (ret)
+		return ret;
 	return dev_ioctl(dco, OVPN_IOCTL_MP_ADD_IROUTE, &r, sizeof(r));
+}
+
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		   const struct in_addr *dst4, const struct in6_addr *dst6,
+		   int prefixlen)
+{
+	OVPN_MP_IROUTE r;
+	int ret = iroute_of(dco, peer_id, dst4, dst6, prefixlen, &r);
+
+	if (ret)
+		return ret;
+	return dev_ioctl(dco, OVPN_IOCTL_MP_DEL_IROUTE, &r, sizeof(r));
 }
 
 int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,

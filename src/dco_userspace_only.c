@@ -89,6 +89,19 @@ int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 	return -EINVAL;
 }
 
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen)
+{
+	if (dst4)
+		return udco_route_del(dco, peer_id, AF_INET,
+				      (const uint8_t *)dst4, prefixlen);
+	if (dst6)
+		return udco_route_del(dco, peer_id, AF_INET6,
+				      (const uint8_t *)dst6, prefixlen);
+	return -EINVAL;
+}
+
 int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 		      const void *local, const void *peer)
 {

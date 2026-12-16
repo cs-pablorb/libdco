@@ -591,8 +591,8 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id);
  * redirect-gateway, a network behind a mesh peer — are reached, in mesh
  * and multi-server setups as well as a single client.  Exactly one of
  * @dst4 / @dst6 must be non-NULL.  A peer's own VPN address is an implicit
- * host route and need not be added.  Entries are removed automatically
- * when their peer is deleted.
+ * host route and need not be added.  Entries are removed by
+ * ldco_route_del(), and automatically when their peer is deleted.
  *
  * Userspace backend and Windows: the Linux kernel backend resolves routes
  * through the system routing table (install the route with the peer's VPN
@@ -602,6 +602,23 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id);
  * @return  0 on success, negative errno on failure
  */
 int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen);
+
+/**
+ * ldco_route_del - remove a prefix that ldco_route_add() mapped to a peer
+ *
+ * Removes @peer_id's entry for @dst4/@dst6 (a /@prefixlen prefix, exactly
+ * one non-NULL), leaving the peer and its other entries alone.  An entry
+ * for the same prefix that now serves another peer is not touched.
+ *
+ * As ldco_route_add(), a no-op returning 0 on the Linux kernel backend; on
+ * Windows it removes the driver iroute (OVPN_IOCTL_MP_DEL_IROUTE).
+ *
+ * @return  0 on success, -ENOENT when @peer_id has no such entry (userspace
+ *          backend), negative errno on other failures
+ */
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen);
 
