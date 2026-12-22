@@ -226,7 +226,10 @@ typedef struct ldco_context ldco_context_t;
  * call this (before ldco_new()) to make the next userspace ldco_new() use
  * @fd as the tunnel device instead.  This is how an embedder supplies a
  * tun fd whose creation it does not control — most importantly Android's
- * VpnService.establish() (use detachFd() to transfer ownership).
+ * VpnService.establish() (use detachFd() to transfer ownership).  Darwin
+ * creates no tun device: there @fd is a utun device's, opened by a
+ * privileged process, and udco strips and adds the 4-byte address family
+ * ahead of each packet.
  *
  * libdco takes ownership of @fd (closes it in ldco_free()) and sets it
  * non-blocking; the embedder remains responsible for the interface's
@@ -289,8 +292,7 @@ struct ldco_packet_io {
  * Userspace backend only, not on Windows.  Call before ldco_new(): every
  * userspace engine created from then on exchanges the tunnel's packets
  * through @io instead of a tun device, takes no tun fd
- * (ldco_userspace_attach_tun_fd() is -EBUSY, or -EOPNOTSUPP on Darwin,
- * which never takes one) and leaves addresses, routes and MTU to the
+ * (ldco_userspace_attach_tun_fd() is -EBUSY) and leaves addresses, routes and MTU to the
  * embedder.  Each engine keeps a copy of @io and @user_data, so a later
  * call changes nothing for an engine already up.  NULL goes back to a tun
  * device for the engines created next.
