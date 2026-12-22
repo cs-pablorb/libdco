@@ -22,7 +22,9 @@
 #include "udco_pktio.h"
 #include "udco_udp.h"
 
-/* The kevents in udco's kqueue, by ident and user data alike */
+/* The kevents in udco's kqueue, by ident and user data alike; told apart
+ * by their filter, as a descriptor's kevent may share one of these idents
+ */
 #define EV_TIMER 1
 #define EV_PKTIO 2
 
@@ -154,9 +156,9 @@ int udco_process_events(struct ldco_context *dco)
 
 	while ((n = kevent(o->kq, NULL, 0, evs, 4, &now)) > 0) {
 		for (int e = 0; e < n; e++) {
-			if (evs[e].ident == EV_TIMER)
+			if (evs[e].filter == EVFILT_TIMER)
 				udco_timers(dco, true);
-			else if (evs[e].ident == EV_PKTIO)
+			else if (evs[e].filter == EVFILT_USER)
 				pktio_drain(dco);
 		}
 		if (n < 4)
