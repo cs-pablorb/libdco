@@ -69,6 +69,9 @@ else
                'src/udco_@0@.c'.format(os), 'src/socket_@0@.c'.format(os)]
     # the packet interface takes packets from another thread
     deps    = crypto_deps + [dependency('threads')]
+    if os == 'linux'
+        sources += ['src/udco_tun_linux.c']
+    endif
     # only Linux has the ovpn kernel module
     if get_option('userspace_only') or is_darwin
         # udco alone: neither the kernel backend nor libnl
