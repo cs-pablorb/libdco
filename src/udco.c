@@ -42,6 +42,7 @@
 #include <string.h>
 #include <time.h>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 
 #include "udco_os.h"
@@ -73,7 +74,6 @@ static const uint8_t udco_keepalive_msg[UDCO_KEEPALIVE_SIZE] = {
 #define UDCO_REPLAY_WINDOW 256
 
 struct udco_key {
-	bool valid;
 	uint8_t key_id;
 	EVP_CIPHER_CTX *enc;
 	EVP_CIPHER_CTX *dec;
@@ -89,7 +89,6 @@ struct udco_key {
 };
 
 struct udco_peer {
-	bool used;
 	uint32_t peer_id; /* unique local handle */
 	uint32_t tx_id; /* stamped on TX */
 	uint32_t rx_id; /* matched on RX (per socket) */
@@ -119,7 +118,7 @@ struct udco_peer {
 	struct in_addr snat4_local, snat4_peer;
 	struct in6_addr snat6_local, snat6_peer;
 
-	struct udco_key keys[2]; /* [LDCO_KEY_SLOT_PRIMARY/SECONDARY] */
+	struct udco_key *keys[2]; /* [LDCO_KEY_SLOT_PRIMARY/SECONDARY] */
 
 	int keepalive_interval; /* seconds, 0 = off */
 	int keepalive_timeout; /* seconds, 0 = off */
@@ -152,7 +151,7 @@ struct udco {
 	int64_t next_tick; /* the engine's 1 s tick, os_now_ms() */
 	int64_t armed; /* when the timer fires */
 	struct udp_batch *txb; /* data packets the pass has not sent yet */
-	struct udco_peer peers[UDCO_MAX_PEERS];
+	struct udco_peer *peers[UDCO_MAX_PEERS];
 	struct udco_route routes[UDCO_MAX_ROUTES];
 };
 
@@ -191,12 +190,19 @@ static time_t now_sec(void)
 	return (time_t)(os_now_ms() / 1000);
 }
 
-static struct udco_peer *peer_by_id(struct udco *u, uint32_t peer_id)
+static int peer_slot(const struct udco *u, uint32_t peer_id)
 {
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
-		if (u->peers[i].used && u->peers[i].peer_id == peer_id)
-			return &u->peers[i];
-	return NULL;
+		if (u->peers[i] && u->peers[i]->peer_id == peer_id)
+			return i;
+	return -1;
+}
+
+static struct udco_peer *peer_by_id(const struct udco *u, uint32_t peer_id)
+{
+	int i = peer_slot(u, peer_id);
+
+	return i < 0 ? NULL : u->peers[i];
 }
 
 /* IP bytes and port of @sa; an IPv4-mapped IPv6 address counts as IPv4 */
@@ -269,11 +275,11 @@ static struct udco_peer *sole_peer(struct udco *u)
 	struct udco_peer *only = NULL;
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		if (!u->peers[i].used)
+		if (!u->peers[i])
 			continue;
 		if (only)
 			return NULL; /* more than one */
-		only = &u->peers[i];
+		only = u->peers[i];
 	}
 	return only && only->router ? only : NULL;
 }
@@ -313,9 +319,9 @@ static struct udco_peer *lookup_peer(struct udco *u, int family,
 
 	/* implicit host route: a peer's own VPN address (most specific) */
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *p = &u->peers[i];
+		struct udco_peer *p = u->peers[i];
 
-		if (!p->used)
+		if (!p)
 			continue;
 		if (family == AF_INET && p->has_vpn4 &&
 		    memcmp(addr, &p->vpn4, 4) == 0)
@@ -354,22 +360,31 @@ static void purge_routes(struct udco *u, uint32_t peer_id)
 /* Key slots                                                            */
 /* ------------------------------------------------------------------ */
 
-static void key_clear(struct udco_key *k)
+static void key_free(struct udco_key *k)
 {
+	if (!k)
+		return;
 	EVP_CIPHER_CTX_free(k->enc);
 	EVP_CIPHER_CTX_free(k->dec);
-	memset(k, 0, sizeof(*k));
+	OPENSSL_cleanse(k, sizeof(*k)); /* the nonce tails */
+	free(k);
 }
 
-/* Free @p's slot: its keys, and the routes that point to it */
-static void peer_release(struct udco *u, struct udco_peer *p)
+static void peer_free(struct udco_peer *p)
 {
-	const uint32_t peer_id = p->peer_id;
+	key_free(p->keys[0]);
+	key_free(p->keys[1]);
+	free(p);
+}
 
-	key_clear(&p->keys[0]);
-	key_clear(&p->keys[1]);
-	memset(p, 0, sizeof(*p));
-	purge_routes(u, peer_id);
+/* Free the peer in @slot, its keys, and the routes that point to it */
+static void peer_release(struct udco *u, int slot)
+{
+	struct udco_peer *p = u->peers[slot];
+
+	u->peers[slot] = NULL;
+	purge_routes(u, p->peer_id);
+	peer_free(p);
 }
 
 static const EVP_CIPHER *cipher_for(ldco_cipher_t cipher, size_t klen)
@@ -388,51 +403,56 @@ static const EVP_CIPHER *cipher_for(ldco_cipher_t cipher, size_t klen)
 	}
 }
 
-static int key_setup(struct udco_key *k, int key_id, ldco_cipher_t cipher,
-		     const uint8_t *ekey, size_t eklen, const uint8_t *etail,
-		     const uint8_t *dkey, size_t dklen, const uint8_t *dtail)
+/* Bind cipher + key once; per-packet calls only reset the IV */
+static EVP_CIPHER_CTX *ctx_new(const EVP_CIPHER *c, const uint8_t *key,
+			       int enc)
+{
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+
+	if (!ctx)
+		return NULL;
+	if (EVP_CipherInit_ex(ctx, c, NULL, NULL, NULL, enc) != 1 ||
+	    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, UDCO_NONCE_SIZE,
+				NULL) != 1 ||
+	    EVP_CipherInit_ex(ctx, NULL, NULL, key, NULL, enc) != 1) {
+		EVP_CIPHER_CTX_free(ctx);
+		return NULL;
+	}
+	return ctx;
+}
+
+static int key_new(struct udco_key **out, int key_id, ldco_cipher_t cipher,
+		   const uint8_t *ekey, size_t eklen, const uint8_t *etail,
+		   const uint8_t *dkey, size_t dklen, const uint8_t *dtail)
 {
 	const EVP_CIPHER *ec = cipher_for(cipher, eklen);
 	const EVP_CIPHER *dc = cipher_for(cipher, dklen);
+	struct udco_key *k;
 
 	if (!ec || !dc)
 		return -EINVAL;
-
-	key_clear(k);
-	k->enc = EVP_CIPHER_CTX_new();
-	k->dec = EVP_CIPHER_CTX_new();
-	if (!k->enc || !k->dec)
-		goto err;
-
-	/* Bind cipher + key once; per-packet calls only reset the IV */
-	if (EVP_EncryptInit_ex(k->enc, ec, NULL, NULL, NULL) != 1 ||
-	    EVP_CIPHER_CTX_ctrl(k->enc, EVP_CTRL_GCM_SET_IVLEN,
-				UDCO_NONCE_SIZE, NULL) != 1 ||
-	    EVP_EncryptInit_ex(k->enc, NULL, NULL, ekey, NULL) != 1)
-		goto err;
-	if (EVP_DecryptInit_ex(k->dec, dc, NULL, NULL, NULL) != 1 ||
-	    EVP_CIPHER_CTX_ctrl(k->dec, EVP_CTRL_GCM_SET_IVLEN,
-				UDCO_NONCE_SIZE, NULL) != 1 ||
-	    EVP_DecryptInit_ex(k->dec, NULL, NULL, dkey, NULL) != 1)
-		goto err;
-
+	k = calloc(1, sizeof(*k));
+	if (!k)
+		return -ENOMEM;
+	k->enc = ctx_new(ec, ekey, 1);
+	k->dec = ctx_new(dc, dkey, 0);
+	if (!k->enc || !k->dec) {
+		key_free(k);
+		return -ENOMEM;
+	}
 	memcpy(k->enc_tail, etail, LDCO_NONCE_TAIL_SIZE);
 	memcpy(k->dec_tail, dtail, LDCO_NONCE_TAIL_SIZE);
 	k->key_id = (uint8_t)key_id;
-	k->valid = true;
+	*out = k;
 	return 0;
-
-err:
-	key_clear(k);
-	return -ENOMEM;
 }
 
 /* Select the RX key slot whose key_id matches the packet's */
 static struct udco_key *key_for_rx(struct udco_peer *p, uint8_t key_id)
 {
 	for (int s = 0; s < 2; s++)
-		if (p->keys[s].valid && p->keys[s].key_id == key_id)
-			return &p->keys[s];
+		if (p->keys[s] && p->keys[s]->key_id == key_id)
+			return p->keys[s];
 	return NULL;
 }
 
@@ -520,7 +540,7 @@ int udco_wire_xmit(struct ldco_context *dco, struct ldco_socket *s,
 static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 			size_t plen)
 {
-	struct udco_key *k = &p->keys[LDCO_KEY_SLOT_PRIMARY];
+	struct udco_key *k = p->keys[LDCO_KEY_SLOT_PRIMARY];
 	struct ldco_socket *s = p->sock;
 	/* room either side for a filter */
 	uint8_t buf[LDCO_WIRE_BUF];
@@ -528,7 +548,7 @@ static int udco_peer_tx(struct udco_peer *p, const uint8_t *payload,
 	uint8_t iv[UDCO_NONCE_SIZE];
 	int outl = 0, finl = 0;
 
-	if (!k->valid || plen > UDCO_MAX_PKT)
+	if (!k || plen > UDCO_MAX_PKT)
 		return -EINVAL;
 
 	/* 32-bit id space exhausted: the key is dead */
@@ -772,9 +792,9 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	int candidates = 0;
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *t = &u->peers[i];
+		struct udco_peer *t = u->peers[i];
 
-		if (!t->used || t->rx_id != rx_id)
+		if (!t || t->rx_id != rx_id)
 			continue;
 		candidates++;
 		if (t->sockfd == socket_fd) {
@@ -907,9 +927,9 @@ void udco_timer_tick(struct ldco_context *dco)
 	time_t now = now_sec();
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *p = &u->peers[i];
+		struct udco_peer *p = u->peers[i];
 
-		if (!p->used)
+		if (!p)
 			continue;
 
 		if (p->keepalive_timeout > 0 &&
@@ -919,7 +939,7 @@ void udco_timer_tick(struct ldco_context *dco)
 			/* clear the slot BEFORE the callback, like the
 			 * kernel, whose notification also follows removal
 			 */
-			peer_release(u, p);
+			peer_release(u, i);
 			ldco_sock_peer_gone(dco, peer_id);
 			if (dco->cbs.peer_del)
 				dco->cbs.peer_del(peer_id,
@@ -940,7 +960,7 @@ void udco_timer_tick(struct ldco_context *dco)
 				dco->cbs.peer_float(p->peer_id,
 						    (struct sockaddr *)&addr,
 						    addrlen, dco->user_data);
-				if (!p->used)
+				if (u->peers[i] != p)
 					continue;
 			}
 		}
@@ -948,14 +968,14 @@ void udco_timer_tick(struct ldco_context *dco)
 		/* Fired from the timer so the callback may rekey or delete
 		 * the peer.
 		 */
-		struct udco_key *k = &p->keys[LDCO_KEY_SLOT_PRIMARY];
+		struct udco_key *k = p->keys[LDCO_KEY_SLOT_PRIMARY];
 
-		if (k->valid && k->tx_pktid >= UDCO_PKTID_WARN &&
+		if (k && k->tx_pktid >= UDCO_PKTID_WARN &&
 		    !k->swap_notified && dco->cbs.key_swap_needed) {
 			k->swap_notified = true;
 			dco->cbs.key_swap_needed(p->peer_id, k->key_id,
 						 dco->user_data);
-			if (!p->used)
+			if (u->peers[i] != p)
 				continue;
 		}
 
@@ -998,25 +1018,29 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  const struct in_addr *vpn_ipv4, const struct in6_addr *vpn_ipv6)
 {
 	struct udco *u = dco->udco;
-	struct udco_peer *p = NULL;
+	struct udco_peer *p;
 	int socket_fd = sock->fd;
+	int slot = -1;
 
 	if (peer_by_id(u, peer_id))
 		return -EEXIST;
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		struct udco_peer *t = &u->peers[i];
+		const struct udco_peer *t = u->peers[i];
 
 		/* same (rx_id, socket) as an existing peer would make one
 		 * of the two unreachable — reject, like the kernel
 		 */
-		if (t->used && t->rx_id == rx_id && t->sockfd == socket_fd)
+		if (t && t->rx_id == rx_id && t->sockfd == socket_fd)
 			return -EEXIST;
-		if (!t->used && !p)
-			p = t;
+		if (!t && slot < 0)
+			slot = i;
 	}
-	if (!p)
+	if (slot < 0)
 		return -ENOSPC;
+	p = calloc(1, sizeof(*p));
+	if (!p)
+		return -ENOMEM;
 
 	/* A TCP peer is sent through its connection's send queue and needs
 	 * no remote address; a UDP peer is sent with sendto() and must have
@@ -1024,7 +1048,6 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	 */
 	bool is_tcp = sock->kind == LDCO_SOCK_TCP;
 
-	memset(p, 0, sizeof(*p));
 	p->peer_id = peer_id;
 	p->tx_id = tx_id & 0xFFFFFF;
 	p->rx_id = rx_id & 0xFFFFFF;
@@ -1046,10 +1069,11 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		p->has_vpn6 = true;
 	}
 	p->last_tx = p->last_rx = now_sec();
-	p->used = true;
+	u->peers[slot] = p;
 	return 0;
 }
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
 		  int keepalive_interval, int keepalive_timeout)
 {
@@ -1066,11 +1090,11 @@ int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
 
 int udco_del_peer(struct ldco_context *dco, uint32_t peer_id)
 {
-	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
+	int slot = peer_slot(dco->udco, peer_id);
 
-	if (!p)
+	if (slot < 0)
 		return -ENOENT;
-	peer_release(dco->udco, p);
+	peer_release(dco->udco, slot);
 	return 0;
 }
 
@@ -1163,6 +1187,7 @@ int udco_route_del(struct ldco_context *dco, uint32_t peer_id, int family,
 	return -ENOENT;
 }
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_peer_set_router(struct ldco_context *dco, uint32_t peer_id,
 			 bool router)
 {
@@ -1174,6 +1199,7 @@ int udco_peer_set_router(struct ldco_context *dco, uint32_t peer_id,
 	return 0;
 }
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 		       const uint8_t *local, const uint8_t *peer)
 {
@@ -1220,9 +1246,9 @@ int udco_get_all_peer_stats(struct ldco_context *dco)
 	struct udco *u = dco->udco;
 
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
-		if (u->peers[i].used && dco->cbs.peer_stats)
-			dco->cbs.peer_stats(u->peers[i].peer_id,
-					    &u->peers[i].stats,
+		if (u->peers[i] && dco->cbs.peer_stats)
+			dco->cbs.peer_stats(u->peers[i]->peer_id,
+					    &u->peers[i]->stats,
 					    dco->user_data);
 	return 0;
 }
@@ -1231,6 +1257,7 @@ int udco_get_all_peer_stats(struct ldco_context *dco)
 /* Key management                                                       */
 /* ------------------------------------------------------------------ */
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
 		 ldco_key_slot_t slot, ldco_cipher_t cipher,
 		 const uint8_t *encrypt_key, size_t encrypt_key_len,
@@ -1243,11 +1270,20 @@ int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
 		return -ENOENT;
 	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
 		return -EINVAL;
-	return key_setup(&p->keys[slot], key_id, cipher, encrypt_key,
-			 encrypt_key_len, encrypt_nonce_tail, decrypt_key,
-			 decrypt_key_len, decrypt_nonce_tail);
+
+	struct udco_key *k;
+	int ret = key_new(&k, key_id, cipher, encrypt_key, encrypt_key_len,
+			  encrypt_nonce_tail, decrypt_key, decrypt_key_len,
+			  decrypt_nonce_tail);
+
+	if (ret < 0)
+		return ret;
+	key_free(p->keys[slot]);
+	p->keys[slot] = k;
+	return 0;
 }
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id)
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
@@ -1255,13 +1291,14 @@ int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id)
 	if (!p)
 		return -ENOENT;
 
-	struct udco_key tmp = p->keys[LDCO_KEY_SLOT_PRIMARY];
+	struct udco_key *tmp = p->keys[LDCO_KEY_SLOT_PRIMARY];
 
 	p->keys[LDCO_KEY_SLOT_PRIMARY] = p->keys[LDCO_KEY_SLOT_SECONDARY];
 	p->keys[LDCO_KEY_SLOT_SECONDARY] = tmp;
 	return 0;
 }
 
+/* cppcheck-suppress constParameterPointer ; it changes @dco's peer */
 int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 		 ldco_key_slot_t slot)
 {
@@ -1271,7 +1308,8 @@ int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 		return -ENOENT;
 	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
 		return -EINVAL;
-	key_clear(&p->keys[slot]);
+	key_free(p->keys[slot]);
+	p->keys[slot] = NULL;
 	return 0;
 }
 
@@ -1313,12 +1351,9 @@ void udco_free(struct ldco_context *dco)
 
 	if (!u)
 		return;
-	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
-		if (u->peers[i].used) {
-			key_clear(&u->peers[i].keys[0]);
-			key_clear(&u->peers[i].keys[1]);
-		}
-	}
+	for (int i = 0; i < UDCO_MAX_PEERS; i++)
+		if (u->peers[i])
+			peer_free(u->peers[i]);
 	udco_os_free(dco, u->os);
 	free(u->txb);
 	free(u);
