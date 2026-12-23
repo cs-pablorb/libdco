@@ -199,8 +199,11 @@ int udco_process_events(struct ldco_context *dco)
 				udco_timers(dco, true);
 			else if (evs[e].ident == EV_PKTIO)
 				pktio_drain(dco);
-			else if (evs[e].ident == EV_BACK)
+			else if (evs[e].ident == EV_BACK) {
 				udco_hand_back(dco);
+				if (o->pktio)
+					pktio_drain(dco);
+			}
 		}
 		if (n < 4)
 			break;

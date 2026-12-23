@@ -606,13 +606,18 @@ void batch_unkey(struct udco_batch *b)
 
 void batch_free(struct udco *u, struct udco_batch *b)
 {
+	bool kick;
+
 	pkts_put(u, b->pkts, b->n);
 	batch_unkey(b);
 	peer_put(b->peer);
 	pool_mem_lock(u);
+	kick = pool_uncharge(u, b);
 	b->next = u->free_batches;
 	u->free_batches = b;
 	pool_mem_unlock(u);
+	if (kick)
+		pool_kick(u);
 }
 
 /* To the workers, or all of its way here */

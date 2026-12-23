@@ -391,8 +391,11 @@ int udco_process_events(struct ldco_context *dco)
 	while ((n = epoll_wait(o->epoll_fd, evs, 8, 0)) > 0) {
 		for (int e = 0; e < n; e++) {
 			if (evs[e].data.fd == o->back_fd) {
-				if (event_take(o->back_fd))
+				if (event_take(o->back_fd)) {
 					udco_hand_back(dco);
+					if (o->pktio_fd >= 0)
+						pktio_drain(dco);
+				}
 			} else if (evs[e].data.fd == o->tun_fd) {
 				uint8_t pkt[UDCO_MAX_PKT];
 				size_t len;

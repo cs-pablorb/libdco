@@ -151,6 +151,8 @@ struct udco_batch {
 	bool keepalive; /* TX: the keepalive message, not tun traffic */
 	bool keep; /* RX: delivered even once the peer is dead */
 	bool done; /* crypto finished */
+	int charged; /* packets counted as in flight */
+	bool parked; /* TX: no longer in udco_tx_room()'s count */
 	int n;
 	struct udco_pkt *pkts[UDCO_BATCH];
 };

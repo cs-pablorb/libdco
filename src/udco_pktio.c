@@ -40,6 +40,8 @@ static struct ldco_packet_io e_io;
 static void *e_io_data;
 static bool e_rx_pending; /* rx was called since the last rx_done */
 static uint8_t *e_drain;
+static size_t e_len, e_off; /* its bytes, and those already sent */
+static bool e_refused; /* tx_ready is owed once those are sent */
 
 static struct {
 	pthread_mutex_t lock;
@@ -117,6 +119,8 @@ int pktio_open(void (*wake)(void *arg), void *arg, bool workers)
 	e_io = g_io;
 	e_io_data = g_io_data;
 	e_rx_pending = false;
+	e_len = e_off = 0;
+	e_refused = false;
 	pthread_mutex_lock(&g_txq.lock);
 	g_txq.fill = fill;
 	g_txq.fill_len = 0;
@@ -158,27 +162,46 @@ void pktio_rx_done(void)
 
 void pktio_drain(struct ldco_context *dco)
 {
-	uint8_t *buf = e_drain;
-	size_t len, off = 0;
-	bool refused;
+	bool resumed = e_off < e_len;
 
-	pthread_mutex_lock(&g_txq.lock);
-	e_drain = g_txq.fill;
-	g_txq.fill = buf;
-	len = g_txq.fill_len;
-	g_txq.fill_len = 0;
-	refused = g_txq.refused;
-	g_txq.refused = false;
-	pthread_mutex_unlock(&g_txq.lock);
+	if (!resumed) {
+		uint8_t *buf = e_drain;
 
-	buf = e_drain;
-	while (off + 2 <= len) {
-		size_t plen = ((size_t)buf[off] << 8) | buf[off + 1];
+		pthread_mutex_lock(&g_txq.lock);
+		e_drain = g_txq.fill;
+		g_txq.fill = buf;
+		e_len = g_txq.fill_len;
+		g_txq.fill_len = 0;
+		e_refused = g_txq.refused;
+		g_txq.refused = false;
+		pthread_mutex_unlock(&g_txq.lock);
+		e_off = 0;
+	}
 
-		udco_tun_tx(dco, buf + off + 2, plen);
-		off += 2 + plen;
+	for (int n = 0; e_off < e_len; n++) {
+		const uint8_t *p = e_drain + e_off;
+		size_t plen = ((size_t)p[0] << 8) | p[1];
+
+		/* the crypto workers are behind: called again once they are
+		 * not, and meanwhile the queue fills
+		 */
+		if (n % 32 == 0 && !udco_tx_room(dco)) {
+			udco_tun_tx_end(dco);
+			return;
+		}
+		udco_tun_tx(dco, p + 2, plen);
+		e_off += 2 + plen;
 	}
 	udco_tun_tx_end(dco);
-	if (refused && e_io.tx_ready)
+	if (resumed) {
+		/* the wake-up for what was queued meanwhile was used up */
+		pthread_mutex_lock(&g_txq.lock);
+		if (g_txq.fill_len)
+			g_txq.wake(g_txq.wake_arg);
+		pthread_mutex_unlock(&g_txq.lock);
+	}
+	if (e_refused && e_io.tx_ready) {
+		e_refused = false;
 		e_io.tx_ready(e_io_data);
+	}
 }

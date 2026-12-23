@@ -38,6 +38,12 @@
 /* A peer's queue: batches to send, and packets received */
 #define POOL_TX_BATCHES 64
 #define POOL_RX_PKTS (64 * UDCO_BATCH)
+/* Packets of all peers in flight, each direction */
+#define POOL_INFLIGHT 8192
+/* TX batches in flight past which the packet interface's queue waits: less
+ * than POOL_TX_BATCHES, so that no peer's queue drops its packets
+ */
+#define POOL_TX_ROOM 48
 /* A socket full for this long is stuck, and its peer drops what comes past
  * these packets, so that it does not take the room of the others
  */
@@ -96,7 +102,12 @@ struct udco_pool {
 	pthread_mutex_t gate;
 	pthread_rwlock_t table;
 
-	pthread_mutex_t mem; /* the free lists */
+	/* the free lists, and what is in flight */
+	pthread_mutex_t mem;
+	pthread_cond_t space;
+	int inflight[2]; /* packets, [tx] */
+	int tx_batches;
+	bool tx_waiting; /* the packet interface waits for room */
 
 	pthread_mutex_t cq_lock;
 	pthread_cond_t cq_cond;
@@ -195,6 +206,94 @@ void pool_remote_unlock(struct udco_peer *p)
 }
 
 /* ------------------------------------------------------------------ */
+/* Packets in flight                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Count @b as in flight.  With @wait, once it fits, or the engine stops;
+ * false means drop it
+ */
+static bool inflight_charge(struct udco_pool *pool, struct udco_batch *b,
+			    bool wait)
+{
+	int *n = &pool->inflight[b->tx];
+	bool ok;
+
+	pthread_mutex_lock(&pool->mem);
+	while (wait && *n + b->n > POOL_INFLIGHT && !at_load(&pool->stopping))
+		pthread_cond_wait(&pool->space, &pool->mem);
+	ok = *n + b->n <= POOL_INFLIGHT;
+	if (ok) {
+		*n += b->n;
+		b->charged = b->n;
+		pool->tx_batches += b->tx;
+	}
+	pthread_mutex_unlock(&pool->mem);
+	return ok;
+}
+
+/* Under pool->mem, a TX batch less: whether the caller's thread is to know */
+static bool room_again(struct udco_pool *pool)
+{
+	pool->tx_batches--;
+	if (!pool->tx_waiting || pool->tx_batches > POOL_TX_ROOM / 2)
+		return false;
+	pool->tx_waiting = false;
+	return true;
+}
+
+bool pool_uncharge(const struct udco *u, const struct udco_batch *b)
+{
+	struct udco_pool *pool = u->pool;
+
+	if (!pool || !b->charged)
+		return false;
+	pool->inflight[b->tx] -= b->charged;
+	if (!b->tx)
+		return false;
+	pthread_cond_signal(&pool->space);
+	return !b->parked && room_again(pool);
+}
+
+/* @q is stuck, and its lock held: the packet interface does not wait for its
+ * batches
+ */
+static void tx_park(struct udco *u, const struct pool_peer *q)
+{
+	bool kick = false;
+
+	pthread_mutex_lock(&u->pool->mem);
+	for (struct udco_batch *b = q->tx.head; b; b = b->seq_next) {
+		if (b->parked)
+			continue;
+		b->parked = true;
+		kick |= room_again(u->pool);
+	}
+	pthread_mutex_unlock(&u->pool->mem);
+	if (kick)
+		pool_kick(u);
+}
+
+void pool_kick(const struct udco *u)
+{
+	udco_os_kick(u->os);
+}
+
+bool udco_tx_room(struct ldco_context *dco)
+{
+	struct udco_pool *pool = dco->udco->pool;
+	bool ok;
+
+	if (!pool)
+		return true;
+	pthread_mutex_lock(&pool->mem);
+	ok = pool->tx_batches < POOL_TX_ROOM;
+	if (!ok)
+		pool->tx_waiting = true;
+	pthread_mutex_unlock(&pool->mem);
+	return ok;
+}
+
+/* ------------------------------------------------------------------ */
 /* A peer's queue drained, by the workers and the sender thread         */
 /* ------------------------------------------------------------------ */
 
@@ -226,7 +325,7 @@ static void hand_back(struct udco *u, struct udco_batch *list)
 		pool->back_tail = b;
 	}
 	pthread_mutex_unlock(&pool->back_lock);
-	udco_os_kick(u->os);
+	pool_kick(u);
 }
 
 /*
@@ -364,7 +463,7 @@ static void seq_unpop(struct pool_seq *s, struct udco_batch *list)
 }
 
 /* The socket is full, and @q's lock held.  Once it is stuck, the oldest
- * packets are dropped
+ * packets make room for those of the other peers
  */
 static void tx_full(struct udco *u, struct pool_peer *q)
 {
@@ -389,6 +488,7 @@ static void tx_full(struct udco *u, struct pool_peer *q)
 		q->off = 0;
 		batch_free(u, b);
 	}
+	tx_park(u, q);
 }
 
 /* Drain @s, a queue of @q, of the batches done at its head: under its lock,
@@ -561,12 +661,13 @@ static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 	const struct udco_peer *p = b->peer;
 	struct pool_peer *q = p->q;
 	struct pool_seq *s = &q->tx;
+	bool ok = inflight_charge(pool, b, wait);
 
 	pthread_mutex_lock(&s->lock);
-	while (wait && !at_load(&p->dead) && !at_load(&pool->stopping) &&
+	while (ok && wait && !at_load(&p->dead) && !at_load(&pool->stopping) &&
 	       !q->stuck && s->batches + q->back >= POOL_TX_BATCHES)
 		pthread_cond_wait(&s->cond, &s->lock);
-	if (at_load(&p->dead) || !p->keys[LDCO_KEY_SLOT_PRIMARY] ||
+	if (!ok || at_load(&p->dead) || !p->keys[LDCO_KEY_SLOT_PRIMARY] ||
 	    s->batches + q->back >= POOL_TX_BATCHES ||
 	    (q->stuck && s->pkts + b->n > POOL_STUCK_PKTS)) {
 		pthread_mutex_unlock(&s->lock);
@@ -582,6 +683,8 @@ static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 	s->tail = b;
 	s->batches++;
 	s->pkts += b->n;
+	if (q->stuck)
+		tx_park(u, q);
 	pthread_mutex_unlock(&s->lock);
 	cq_push(pool, b);
 }
@@ -652,8 +755,10 @@ static void rx_submit(struct udco *u, struct udco_batch *b)
 		q->src_any = true;
 	}
 
+	bool ok = inflight_charge(u->pool, b, false);
+
 	pthread_mutex_lock(&s->lock);
-	if (s->pkts + b->n > POOL_RX_PKTS) {
+	if (!ok || s->pkts + b->n > POOL_RX_PKTS) {
 		pthread_mutex_unlock(&s->lock);
 		batch_free(u, b);
 		return;
@@ -996,6 +1101,7 @@ int pool_new(struct udco *u)
 	pthread_mutex_init(&pool->gate, NULL);
 	pthread_rwlock_init(&pool->table, NULL);
 	pthread_mutex_init(&pool->mem, NULL);
+	pthread_cond_init(&pool->space, NULL);
 	pthread_mutex_init(&pool->cq_lock, NULL);
 	pthread_cond_init(&pool->cq_cond, NULL);
 	pthread_mutex_init(&pool->back_lock, NULL);
@@ -1062,6 +1168,9 @@ void pool_stop(struct udco *u)
 	pool->stopped = true;
 
 	at_store(&pool->stopping, true);
+	pthread_mutex_lock(&pool->mem);
+	pthread_cond_broadcast(&pool->space);
+	pthread_mutex_unlock(&pool->mem);
 	for (int i = 0; i < UDCO_MAX_PEERS; i++) {
 		struct udco_peer *p = u->peers[i];
 
@@ -1112,6 +1221,7 @@ void pool_free(struct udco *u)
 	pthread_mutex_destroy(&pool->gate);
 	pthread_rwlock_destroy(&pool->table);
 	pthread_mutex_destroy(&pool->mem);
+	pthread_cond_destroy(&pool->space);
 	pthread_mutex_destroy(&pool->cq_lock);
 	pthread_cond_destroy(&pool->cq_cond);
 	pthread_mutex_destroy(&pool->back_lock);

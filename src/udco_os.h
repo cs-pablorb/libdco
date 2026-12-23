@@ -77,6 +77,10 @@ bool udco_threaded(const struct ldco_context *dco);
 #ifndef _WIN32
 /* Take what the crypto workers left for the caller's thread */
 void udco_hand_back(struct ldco_context *dco);
+/* Whether there is room for more packets.  If not, the caller's thread is
+ * kicked once there is
+ */
+bool udco_tx_room(struct ldco_context *dco);
 #endif
 /* Once a second: keepalives and peer expiry */
 void udco_timer_tick(struct ldco_context *dco);

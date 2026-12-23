@@ -50,6 +50,11 @@ void pool_key_gone(struct udco *u, struct udco_peer *p, struct udco_key *k);
 
 /* Queue @b for the workers, from the caller's thread */
 void pool_submit(struct udco *u, struct udco_batch *b);
+/* @b is freed: it is no longer in flight.  Under pool_mem_lock(); whether
+ * pool_kick() is due
+ */
+bool pool_uncharge(const struct udco *u, const struct udco_batch *b);
+void pool_kick(const struct udco *u);
 /* Wait until what came in before is judged, by the table as it is */
 void pool_rx_wait(struct udco *u);
 /* Deliver what @p received before, @now or later in the pass */
@@ -99,6 +104,14 @@ static inline void pool_submit(struct udco *u, struct udco_batch *b)
 	(void)u;
 	(void)b;
 }
+static inline bool pool_uncharge(const struct udco *u,
+				 const struct udco_batch *b)
+{
+	(void)u;
+	(void)b;
+	return false;
+}
+static inline void pool_kick(const struct udco *u) { (void)u; }
 static inline void pool_rx_wait(struct udco *u) { (void)u; }
 static inline void pool_settle(struct udco *u, struct udco_peer *p, bool now)
 {
