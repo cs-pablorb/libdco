@@ -188,6 +188,36 @@ else
       link_with           : [libdco, wire_examples],
       build_by_default    : false)
     test('wire', test_wire, timeout : 60)
+    test_load = executable('test-load',
+      sources             : ['tests/test_load.c'],
+      include_directories : inc,
+      link_with           : libdco,
+      dependencies        : [dependency('threads')],
+      build_by_default    : false)
+    test_workers = executable('test-workers',
+      sources             : ['tests/test_workers.c'],
+      include_directories : inc,
+      link_with           : libdco,
+      dependencies        : crypto_deps,
+      build_by_default    : false)
+    foreach n : ['0', '1', '4']
+        test('load-' + n, test_load, args : [n], timeout : 60)
+        test('workers-' + n, test_workers, args : [n], timeout : 60)
+    endforeach
+    # includes udco_pool.c, for its static helpers
+    pool_sources = ['tests/test_udco_pool.c']
+    foreach s : sources
+        if s != 'src/udco_pool.c'
+            pool_sources += s
+        endif
+    endforeach
+    test_udco_pool = executable('test-udco-pool',
+      sources             : pool_sources,
+      include_directories : inc,
+      c_args              : c_args,
+      dependencies        : deps,
+      build_by_default    : false)
+    test('udco-pool', test_udco_pool, timeout : 60)
 endif
 
 # Static analysis: `meson compile -C build cppcheck`.  It checks what this
