@@ -64,10 +64,11 @@ else
     if os == 'linux' and host_machine.system() != 'linux'
         error('libdco builds for Linux, Darwin and Windows only')
     endif
-    sources = ['src/udco.c', 'src/socket.c', 'src/wire.c', 'src/udco_udp.c',
-               'src/udco_pktio.c', 'src/udco_udp_@0@.c'.format(os),
-               'src/udco_@0@.c'.format(os), 'src/socket_@0@.c'.format(os)]
-    # the packet interface takes packets from another thread
+    sources = ['src/udco.c', 'src/udco_pool.c', 'src/socket.c',
+               'src/wire.c', 'src/udco_udp.c', 'src/udco_pktio.c',
+               'src/udco_udp_@0@.c'.format(os), 'src/udco_@0@.c'.format(os),
+               'src/socket_@0@.c'.format(os)]
+    # udco's crypto workers, and the packet interface's queue
     deps    = crypto_deps + [dependency('threads')]
     # only Linux has the ovpn kernel module
     if get_option('userspace_only') or is_darwin

@@ -208,6 +208,7 @@ struct ldco_context {
 #endif
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
 	unsigned int wire_depth; /* inside rx or a dispatch: queue deliveries */
+	bool in_wire_tx; /* inside a filter's tx */
 	struct ldco_wire_queued *wireq, *wireq_tail;
 	unsigned int wireq_len;
 	bool tcp_deferred; /* a TCP socket has tx_deferred set */
@@ -313,9 +314,20 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
 /* ------------------------------------------------------------------ */
 
 int udco_init(struct ldco_context *dco);
+/* End the crypto workers, before the owned sockets close */
+void udco_stop(struct ldco_context *dco);
 void udco_free(struct ldco_context *dco);
-/* Decrypt and deliver what udco_rx() staged */
+/* 0, or -ECHILD in a fork()ed child, whose parent kept the crypto workers */
+int udco_usable(const struct ldco_context *dco);
+/* Decrypt what udco_rx() staged, or have the crypto workers do it */
 void udco_rx_flush(struct ldco_context *dco);
+/* Deliver what @s brought in, before its closure is reported */
+void udco_sock_settle(struct ldco_context *dco, const struct ldco_socket *s);
+/* Deliver what came before a control packet from @src on @s, before
+ * control_rx sees that; false if @s closed meanwhile
+ */
+bool udco_ctl_settle(struct ldco_context *dco, const struct ldco_socket *s,
+		     const struct sockaddr *src);
 int udco_get_fd(const struct ldco_context *dco);
 #ifdef _WIN32
 /* Run the tun over @dev, an ovpn-dco-win device; takes @dev */

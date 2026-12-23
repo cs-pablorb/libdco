@@ -42,6 +42,14 @@ int ldco_userspace_attach_tun_fd(int fd)
 	return -EOPNOTSUPP;
 }
 
+/* Nor crypto workers */
+int ldco_userspace_set_workers(int n)
+{
+	if (n < 0 || n > 64)
+		return -EINVAL;
+	return n ? -EOPNOTSUPP : 0;
+}
+
 static VOID CALLBACK timer_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx,
 			      PTP_TIMER timer)
 {

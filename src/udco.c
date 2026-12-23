@@ -26,9 +26,11 @@
  * and the socket drain are the platform's (udco_os.h): udco_linux.c,
  * udco_darwin.c and udco_win.c.
  *
- * Packets travel in batches of one peer's.  A batch is encrypted and sent,
- * or decrypted and delivered, where it is submitted, and only one is open at
- * a time, so the order is that of one packet after the other.
+ * Packets travel in batches of one peer's.  By default a batch is encrypted
+ * and sent, or decrypted and delivered, where it is submitted, on the
+ * caller's thread, and only one is open at a time, so the order is that of
+ * one packet after the other.  With crypto workers (udco_pool.c) the same
+ * steps run on their threads.
  *
  * Intended for platforms without the ovpn module — most notably Android,
  * where the data plane must run in userspace over the fd provided by
@@ -50,6 +52,7 @@
 #include <openssl/evp.h>
 
 #include "udco_int.h"
+#include "udco_pool.h"
 
 _Static_assert(LDCO_WIRE_PKT_MAX == UDCO_HDR_SIZE + UDCO_MAX_PKT,
 	       "a wire buffer holds a data packet");
@@ -140,7 +143,7 @@ static int sockaddr_ip(const struct sockaddr *sa, const uint8_t **ip,
 	return 0;
 }
 
-static bool sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b)
+bool sockaddr_equal(const struct sockaddr *a, const struct sockaddr *b)
 {
 	const uint8_t *aip = NULL, *bip = NULL;
 	in_port_t aport = 0, bport = 0;
@@ -168,12 +171,14 @@ static void peer_update_remote(struct udco_peer *p, const struct sockaddr *src,
 	if (srclen < len)
 		return;
 
+	pool_remote_lock(p);
 	if (!sockaddr_equal((const struct sockaddr *)&p->remote, src)) {
 		memset(&p->remote, 0, sizeof(p->remote));
 		memcpy(&p->remote, src, len);
 		p->remote_len = len;
 		p->float_pending = true;
 	}
+	pool_remote_unlock(p);
 }
 
 /* The lone peer, or NULL if there is not exactly one or it is no router.
@@ -273,32 +278,45 @@ static void purge_routes(struct udco *u, uint32_t peer_id)
 
 struct udco_key *key_get(struct udco_key *k)
 {
-	k->refs++;
+	at_add(&k->refs, 1);
 	return k;
+}
+
+/* Free what is secret of @k, wiping it */
+static void key_wipe(struct udco_key *k)
+{
+	for (int i = 0; i < k->nctx; i++) {
+		if (k->enc)
+			EVP_CIPHER_CTX_free(k->enc[i]);
+		if (k->dec)
+			EVP_CIPHER_CTX_free(k->dec[i]);
+	}
+	free(k->enc);
+	free(k->dec);
+	OPENSSL_cleanse(k, sizeof(*k)); /* the nonce tails */
 }
 
 static void key_put(struct udco_key *k)
 {
-	if (!k || --k->refs)
+	if (!k || at_drop(&k->refs, 1) != 1)
 		return;
-	EVP_CIPHER_CTX_free(k->enc);
-	EVP_CIPHER_CTX_free(k->dec);
-	OPENSSL_cleanse(k, sizeof(*k)); /* the nonce tails */
+	key_wipe(k);
 	free(k);
 }
 
-static struct udco_peer *peer_get(struct udco_peer *p)
+struct udco_peer *peer_get(struct udco_peer *p)
 {
-	p->refs++;
+	at_add(&p->refs, 1);
 	return p;
 }
 
-static void peer_put(struct udco_peer *p)
+void peer_put(struct udco_peer *p)
 {
-	if (--p->refs)
+	if (at_drop(&p->refs, 1) != 1)
 		return;
 	key_put(p->keys[0]);
 	key_put(p->keys[1]);
+	pool_peer_free(p);
 	free(p);
 }
 
@@ -336,9 +354,10 @@ static EVP_CIPHER_CTX *ctx_new(const EVP_CIPHER *c, const uint8_t *key,
 	return ctx;
 }
 
-static int key_new(struct udco_key **out, int key_id, ldco_cipher_t cipher,
-		   const uint8_t *ekey, size_t eklen, const uint8_t *etail,
-		   const uint8_t *dkey, size_t dklen, const uint8_t *dtail)
+static int key_new(struct udco_key **out, int nctx, int key_id,
+		   ldco_cipher_t cipher, const uint8_t *ekey, size_t eklen,
+		   const uint8_t *etail, const uint8_t *dkey, size_t dklen,
+		   const uint8_t *dtail)
 {
 	const EVP_CIPHER *ec = cipher_for(cipher, eklen);
 	const EVP_CIPHER *dc = cipher_for(cipher, dklen);
@@ -350,17 +369,26 @@ static int key_new(struct udco_key **out, int key_id, ldco_cipher_t cipher,
 	if (!k)
 		return -ENOMEM;
 	k->refs = 1;
-	k->enc = ctx_new(ec, ekey, 1);
-	k->dec = ctx_new(dc, dkey, 0);
-	if (!k->enc || !k->dec) {
-		key_put(k);
-		return -ENOMEM;
+	k->nctx = nctx;
+	k->enc = calloc((size_t)nctx, sizeof(*k->enc));
+	k->dec = calloc((size_t)nctx, sizeof(*k->dec));
+	if (!k->enc || !k->dec)
+		goto err;
+	for (int i = 0; i < nctx; i++) {
+		k->enc[i] = ctx_new(ec, ekey, 1);
+		k->dec[i] = ctx_new(dc, dkey, 0);
+		if (!k->enc[i] || !k->dec[i])
+			goto err;
 	}
 	memcpy(k->enc_tail, etail, LDCO_NONCE_TAIL_SIZE);
 	memcpy(k->dec_tail, dtail, LDCO_NONCE_TAIL_SIZE);
 	k->key_id = (uint8_t)key_id;
 	*out = k;
 	return 0;
+
+err:
+	key_put(k);
+	return -ENOMEM;
 }
 
 /* Select the RX key slot whose key_id matches the packet's */
@@ -424,10 +452,11 @@ static int replay_check(struct udco_key *k, uint32_t id)
 /* Packets and batches                                                  */
 /* ------------------------------------------------------------------ */
 
-static bool pkts_fill(struct udco *u, struct udco_pkt **pkts, int n)
+bool pkts_fill(struct udco *u, struct udco_pkt **pkts, int n)
 {
 	bool ok = true;
 
+	pool_mem_lock(u);
 	for (int i = 0; i < n && u->free_pkts; i++) {
 		if (pkts[i])
 			continue;
@@ -437,6 +466,7 @@ static bool pkts_fill(struct udco *u, struct udco_pkt **pkts, int n)
 	}
 	if (u->n_free_pkts < u->idle_pkts)
 		u->idle_pkts = u->n_free_pkts;
+	pool_mem_unlock(u);
 
 	for (int i = 0; i < n; i++)
 		if (!pkts[i] && !(pkts[i] = malloc(sizeof(*pkts[i]))))
@@ -461,10 +491,11 @@ static void pkts_free(struct udco_pkt *list)
  */
 #define UDCO_PKTS_KEEP 4096
 
-static void pkts_put(struct udco *u, struct udco_pkt **pkts, int n)
+void pkts_put(struct udco *u, struct udco_pkt **pkts, int n)
 {
 	struct udco_pkt *trim = NULL;
 
+	pool_mem_lock(u);
 	for (int i = 0; i < n; i++) {
 		struct udco_pkt **list = &u->free_pkts;
 
@@ -477,6 +508,7 @@ static void pkts_put(struct udco *u, struct udco_pkt **pkts, int n)
 		pkts[i]->next = *list;
 		*list = pkts[i];
 	}
+	pool_mem_unlock(u);
 
 	pkts_free(trim);
 }
@@ -497,6 +529,7 @@ static void pkts_trim(struct udco *u)
 	struct udco_batch *batches = NULL;
 	struct udco_pkt *trim = NULL;
 
+	pool_mem_lock(u);
 	for (; u->idle_pkts > 0; u->idle_pkts--) {
 		struct udco_pkt *pkt = u->free_pkts;
 
@@ -510,6 +543,7 @@ static void pkts_trim(struct udco *u)
 		batches = u->free_batches;
 		u->free_batches = NULL;
 	}
+	pool_mem_unlock(u);
 
 	pkts_free(trim);
 	batches_free(batches);
@@ -543,47 +577,58 @@ static void pkt_unget(struct udco *u, struct udco_pkt *pkt)
 	u->spare = pkt;
 }
 
-/* An empty batch for @p under @k: takes a reference on both */
+/* An empty batch for @p under @k, which may come later: takes a reference on
+ * both
+ */
 static struct udco_batch *batch_new(struct udco *u, struct udco_peer *p,
 				    struct udco_key *k, bool tx)
 {
 	struct udco_batch *b;
 
+	pool_mem_lock(u);
 	b = u->free_batches;
 	if (b)
 		u->free_batches = b->next;
+	pool_mem_unlock(u);
 	if (!b && !(b = malloc(sizeof(*b))))
 		return NULL;
-	*b = (struct udco_batch){ .peer = peer_get(p), .key = key_get(k),
-				  .tx = tx };
+	*b = (struct udco_batch){ .peer = peer_get(p),
+				  .key = k ? key_get(k) : NULL, .tx = tx };
 	return b;
 }
 
-static void batch_free(struct udco *u, struct udco_batch *b)
+void batch_unkey(struct udco_batch *b)
 {
-	pkts_put(u, b->pkts, b->n);
-	peer_put(b->peer);
 	key_put(b->key);
 	key_put(b->key2);
-	b->next = u->free_batches;
-	u->free_batches = b;
+	b->key = b->key2 = NULL;
 }
 
-static void batch_stamp(struct udco_batch *b);
-static void batch_crypt(struct udco_batch *b);
-static void batch_receive(struct udco *u, struct udco_batch *b);
-static void batch_send(struct udco *u, struct udco_batch *b);
+void batch_free(struct udco *u, struct udco_batch *b)
+{
+	pkts_put(u, b->pkts, b->n);
+	batch_unkey(b);
+	peer_put(b->peer);
+	pool_mem_lock(u);
+	b->next = u->free_batches;
+	u->free_batches = b;
+	pool_mem_unlock(u);
+}
 
-/* All of its way */
+/* To the workers, or all of its way here */
 static void batch_submit(struct udco *u, struct udco_batch *b)
 {
+	if (u->pool) {
+		pool_submit(u, b);
+		return;
+	}
 	if (b->tx) {
 		batch_stamp(b);
-		batch_crypt(b);
+		batch_crypt(b, 0);
 		batch_send(u, b);
 	} else {
-		batch_crypt(b);
-		batch_receive(u, b);
+		batch_crypt(b, 0);
+		batch_receive(u, b, false);
 	}
 	batch_free(u, b);
 }
@@ -635,11 +680,10 @@ static struct udco_batch *stage_batch(struct udco *u, struct udco_stage *st,
 	return b;
 }
 
-static void batch_stamp(struct udco_batch *b)
+void batch_stamp(struct udco_batch *b)
 {
-	uint64_t id = b->key->tx_ctr;
+	uint64_t id = at_take(&b->key->tx_ctr, (uint64_t)b->n);
 
-	b->key->tx_ctr += (uint64_t)b->n;
 	for (int i = 0; i < b->n; i++) {
 		/* 32-bit id space exhausted: the key is dead */
 		if (++id > UINT32_MAX)
@@ -653,10 +697,10 @@ static void batch_stamp(struct udco_batch *b)
 /* ------------------------------------------------------------------ */
 
 /* cppcheck-suppress constParameterPointer ; in place */
-static int pkt_encrypt(const struct udco_key *k, uint32_t tx_id,
+static int pkt_encrypt(const struct udco_key *k, int w, uint32_t tx_id,
 		       struct udco_pkt *pkt)
 {
-	EVP_CIPHER_CTX *ctx = k->enc;
+	EVP_CIPHER_CTX *ctx = k->enc[w];
 	uint8_t *out = pkt_wire(pkt), *pt = pkt_plain(pkt);
 	uint8_t *tag = out + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
 	uint8_t iv[UDCO_NONCE_SIZE];
@@ -683,9 +727,9 @@ static int pkt_encrypt(const struct udco_key *k, uint32_t tx_id,
 }
 
 /* cppcheck-suppress constParameterPointer ; in place */
-static int pkt_decrypt(const struct udco_key *k, struct udco_pkt *pkt)
+static int pkt_decrypt(const struct udco_key *k, int w, struct udco_pkt *pkt)
 {
-	EVP_CIPHER_CTX *ctx = k->dec;
+	EVP_CIPHER_CTX *ctx = k->dec[w];
 	uint8_t *in = pkt_wire(pkt), *ct = pkt_plain(pkt);
 	uint8_t *tag = in + UDCO_OP_SIZE + UDCO_PKTID_SIZE;
 	uint8_t iv[UDCO_NONCE_SIZE];
@@ -707,15 +751,16 @@ static int pkt_decrypt(const struct udco_key *k, struct udco_pkt *pkt)
 	return outl + finl;
 }
 
-static void batch_crypt(struct udco_batch *b)
+void batch_crypt(struct udco_batch *b, int w)
 {
 	for (int i = 0; i < b->n; i++) {
 		struct udco_pkt *pkt = b->pkts[i];
 
 		if (pkt->len < 0)
 			continue;
-		pkt->len = b->tx ? pkt_encrypt(b->key, b->peer->tx_id, pkt) :
-				   pkt_decrypt(pkt->alt ? b->key2 : b->key, pkt);
+		pkt->len = b->tx ? pkt_encrypt(b->key, w, b->peer->tx_id, pkt) :
+				   pkt_decrypt(pkt->alt ? b->key2 : b->key, w,
+					       pkt);
 	}
 }
 
@@ -746,8 +791,8 @@ int udco_wire_xmit(struct ldco_context *dco, struct ldco_socket *s,
 				      peer_by_id(dco->udco, peer_id);
 
 	if (p) {
-		p->stats.link_tx_packets++;
-		p->stats.link_tx_bytes += (uint64_t)len;
+		at_add(&p->stats.link_tx_packets, 1);
+		at_add(&p->stats.link_tx_bytes, (uint64_t)len);
 	}
 	return 0;
 }
@@ -761,9 +806,11 @@ static int pkt_xmit(struct udco_peer *p, struct udco_pkt *pkt)
 	struct sockaddr_storage remote;
 	struct ldco_wire_pkt wp;
 
+	pool_remote_lock(p);
 	socklen_t dstlen = p->remote_len;
 
 	memcpy(&remote, &p->remote, dstlen);
+	pool_remote_unlock(p);
 
 	const struct sockaddr *dst = (const struct sockaddr *)&remote;
 
@@ -788,7 +835,7 @@ static int pkt_xmit(struct udco_peer *p, struct udco_pkt *pkt)
 			break;
 		case LDCO_WIRE_STOLEN:
 			/* counted when the filter sends it */
-			p->last_tx = now_sec();
+			at_store(&p->last_tx, now_sec());
 			return 0;
 		default:
 			return -ENOBUFS;
@@ -798,24 +845,25 @@ static int pkt_xmit(struct udco_peer *p, struct udco_pkt *pkt)
 	/* over TCP, onto the send queue control packets share */
 	if (udco_wire_xmit(s->dco, s, p->peer_id, out, outlen, dst, dstlen) < 0)
 		return -ENOBUFS;
-	p->last_tx = now_sec();
+	at_store(&p->last_tx, now_sec());
 	return 0;
 }
 
-static void batch_send(struct udco *u, struct udco_batch *b)
+void batch_send(struct udco *u, struct udco_batch *b)
 {
 	struct udco_peer *p = b->peer;
-	bool dead = p->dead;
+	bool dead = at_load(&p->dead);
 
 	(void)u;
 	/* no further once a filter's tx deletes the peer */
-	for (int i = 0; i < b->n && p->dead == dead; i++) {
+	for (int i = 0; i < b->n && at_load(&p->dead) == dead; i++) {
 		struct udco_pkt *pkt = b->pkts[i];
 
 		if (pkt->len < 0 || pkt_xmit(p, pkt) < 0 || b->keepalive)
 			continue;
-		p->stats.vpn_tx_packets++;
-		p->stats.vpn_tx_bytes += (uint64_t)(pkt->len - UDCO_HDR_SIZE);
+		at_add(&p->stats.vpn_tx_packets, 1);
+		at_add(&p->stats.vpn_tx_bytes,
+		       (uint64_t)(pkt->len - UDCO_HDR_SIZE));
 	}
 }
 
@@ -923,7 +971,7 @@ static void snat_rx(struct udco_peer *p, uint8_t *pkt, size_t len)
 /* Tun-side TX: route by inner destination, encrypt, send               */
 /* ------------------------------------------------------------------ */
 
-static struct udco_peer *tx_route(struct udco *u, const uint8_t *pkt, size_t len)
+struct udco_peer *tx_route(struct udco *u, const uint8_t *pkt, size_t len)
 {
 	struct udco_peer *p = NULL;
 
@@ -943,11 +991,18 @@ static struct udco_peer *tx_route(struct udco *u, const uint8_t *pkt, size_t len
 	return p ? p : sole_peer(u);
 }
 
-static bool tx_stage(struct udco *u, struct udco_stage *st, struct udco_peer *p,
+/* The key a TX batch of @p starts with.  The workers' queue gives it one, so
+ * that a key deleted before that is not in use
+ */
+static struct udco_key *tx_key(const struct udco *u, const struct udco_peer *p)
+{
+	return u->pool ? NULL : p->keys[LDCO_KEY_SLOT_PRIMARY];
+}
+
+bool tx_stage(struct udco *u, struct udco_stage *st, struct udco_peer *p,
 	      struct udco_pkt *pkt)
 {
-	struct udco_batch *b = stage_batch(u, st, p,
-					   p->keys[LDCO_KEY_SLOT_PRIMARY], true);
+	struct udco_batch *b = stage_batch(u, st, p, tx_key(u, p), true);
 
 	if (!b)
 		return false;
@@ -974,7 +1029,7 @@ void udco_tun_tx(struct ldco_context *dco, const uint8_t *data, size_t len)
 	pkt->len = (int)len;
 
 	/* what a filter does may change where the next packet goes */
-	bool now = p->sock->wire.tx;
+	bool now = p->sock->wire.tx && !u->pool;
 
 	if (!tx_stage(u, &u->tx, p, pkt))
 		pkt_unget(u, pkt);
@@ -1062,7 +1117,7 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *data,
 		b->key2 = key_get(k);
 	b->pkts[b->n++] = pkt;
 	/* the packet interface's callback comes before the next packet */
-	if (udco_os_tun_sync(u->os))
+	if (!u->pool && udco_os_tun_sync(u->os))
 		stage_flush(u, &u->rx);
 	return 0;
 }
@@ -1070,6 +1125,20 @@ int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *data,
 void udco_rx_flush(struct ldco_context *dco)
 {
 	stage_flush(dco->udco, &dco->udco->rx);
+}
+
+void udco_sock_settle(struct ldco_context *dco, const struct ldco_socket *s)
+{
+	udco_rx_flush(dco);
+	pool_settle_sock(dco->udco, s, NULL);
+}
+
+bool udco_ctl_settle(struct ldco_context *dco, const struct ldco_socket *s,
+		     const struct sockaddr *src)
+{
+	udco_rx_flush(dco);
+	pool_settle_sock(dco->udco, s, src);
+	return !s->closing; /* a packet interface callback may close it */
 }
 
 /* Whether decrypted @pkt of @p, under @k, goes on to the tun */
@@ -1083,13 +1152,13 @@ static bool rx_accept(struct udco *u, struct udco_peer *p, struct udco_key *k,
 		return false;
 
 	/* any authenticated packet refreshes the keepalive deadline */
-	p->last_rx = now;
+	at_store(&p->last_rx, now);
 	/* TX goes out of the peer's socket: ignore sources seen on another */
 	if (pkt->sockfd == p->sockfd && pkt->srclen)
 		peer_update_remote(p, (const struct sockaddr *)&pkt->src,
 				   pkt->srclen);
-	p->stats.link_rx_packets++;
-	p->stats.link_rx_bytes += plen + UDCO_HDR_SIZE;
+	at_add(&p->stats.link_rx_packets, 1);
+	at_add(&p->stats.link_rx_bytes, plen + UDCO_HDR_SIZE);
 
 	/* keepalive: consumed here, never delivered to the tun */
 	if (plen == UDCO_KEEPALIVE_SIZE &&
@@ -1129,16 +1198,15 @@ static bool rx_accept(struct udco *u, struct udco_peer *p, struct udco_key *k,
 	return true;
 }
 
-/* cppcheck-suppress constParameterPointer ; in place */
 static void rx_write(struct udco *u, struct udco_peer *p, struct udco_pkt *pkt)
 {
 	if (udco_os_tun_write(u->os, pkt_plain(pkt), (size_t)pkt->len) < 0)
 		return;
-	p->stats.vpn_rx_packets++;
-	p->stats.vpn_rx_bytes += (uint64_t)pkt->len;
+	at_add(&p->stats.vpn_rx_packets, 1);
+	at_add(&p->stats.vpn_rx_bytes, (uint64_t)pkt->len);
 }
 
-static void batch_receive(struct udco *u, struct udco_batch *b)
+void batch_receive(struct udco *u, struct udco_batch *b, bool hold)
 {
 	time_t now = now_sec();
 
@@ -1150,9 +1218,19 @@ static void batch_receive(struct udco *u, struct udco_batch *b)
 		if (!rx_accept(u, b->peer, pkt->alt ? b->key2 : b->key, pkt,
 			       now))
 			pkt->len = -1;
-		else
+		else if (!hold)
 			rx_write(u, b->peer, pkt);
 	}
+}
+
+void batch_deliver(struct udco *u, struct udco_batch *b)
+{
+	struct udco_peer *p = b->peer;
+
+	/* a packet interface callback may delete the peer */
+	for (int i = 0; i < b->n && (b->keep || !at_load(&p->dead)); i++)
+		if (b->pkts[i]->len >= 0)
+			rx_write(u, p, b->pkts[i]);
 }
 
 /* One datagram drained off a socket: through the filter, then sorted */
@@ -1188,22 +1266,41 @@ int udco_rx_split(struct ldco_socket *s, uint8_t *buf, size_t n, size_t seg,
 /* Timers: keepalive TX + peer expiry                                   */
 /* ------------------------------------------------------------------ */
 
-/* Take the peer in slot @i out: its keys, and the routes that point to it */
-static void peer_release(struct udco *u, int i)
+/* Hold back the workers from the peer table and what it leads to, to change
+ * it.  What came in before the change is judged before it.
+ */
+static void table_lock(struct udco *u)
+{
+	stage_flush(u, &u->rx);
+	pool_rx_wait(u);
+	pool_wrlock(u);
+}
+
+static void table_unlock(struct udco *u)
+{
+	pool_wrunlock(u);
+}
+
+/* Take the peer in slot @i out: its keys, and the routes that point to it.
+ * What is queued for it goes out, if need be after a @wait for its socket.
+ */
+static void peer_release(struct udco *u, int i, bool wait)
 {
 	struct udco_peer *p = u->peers[i];
 
-	stage_flush(u, &u->rx);
+	table_lock(u);
 	u->peers[i] = NULL;
 	purge_routes(u, p->peer_id);
-	p->dead = true;
+	at_store(&p->dead, true);
+	table_unlock(u);
+	pool_peer_gone(u, p, wait);
 	peer_put(p);
 }
 
 static bool peer_expired(const struct udco_peer *p, time_t now)
 {
 	return p->keepalive_timeout > 0 &&
-	       now - p->last_rx >= p->keepalive_timeout;
+	       now - at_load(&p->last_rx) >= p->keepalive_timeout;
 }
 
 static void keepalive_send(struct udco *u, struct udco_peer *p)
@@ -1213,7 +1310,7 @@ static void keepalive_send(struct udco *u, struct udco_peer *p)
 
 	if (!pkt)
 		return;
-	b = batch_new(u, p, p->keys[LDCO_KEY_SLOT_PRIMARY], true);
+	b = batch_new(u, p, tx_key(u, p), true);
 	if (!b) {
 		pkt_unget(u, pkt);
 		return;
@@ -1233,10 +1330,15 @@ static void peer_tick(struct udco *u, int i, struct udco_peer *p, time_t now)
 	if (peer_expired(p, now)) {
 		uint32_t peer_id = p->peer_id;
 
+		/* what the workers have of it may be news from the peer */
+		pool_settle(u, p, true);
+		if (p->dead || !peer_expired(p, now))
+			return;
+
 		/* clear the slot BEFORE the callback, like the
 		 * kernel, whose notification also follows removal
 		 */
-		peer_release(u, i);
+		peer_release(u, i, false);
 		ldco_sock_peer_gone(dco, peer_id);
 		if (dco->cbs.peer_del)
 			dco->cbs.peer_del(peer_id, LDCO_DEL_PEER_REASON_EXPIRED,
@@ -1250,12 +1352,17 @@ static void peer_tick(struct udco *u, int i, struct udco_peer *p, time_t now)
 	struct sockaddr_storage addr;
 	socklen_t addrlen = 0;
 
+	pool_remote_lock(p);
 	if (p->float_pending) {
 		p->float_pending = false;
 		addr = p->remote;
 		addrlen = p->remote_len;
 	}
+	pool_remote_unlock(p);
 	if (addrlen && dco->cbs.peer_float) {
+		pool_settle(u, p, true); /* the callback may delete it */
+		if (p->dead)
+			return;
 		dco->cbs.peer_float(p->peer_id, (struct sockaddr *)&addr,
 				    addrlen, dco->user_data);
 		if (p->dead)
@@ -1267,18 +1374,21 @@ static void peer_tick(struct udco *u, int i, struct udco_peer *p, time_t now)
 	 */
 	struct udco_key *k = p->keys[LDCO_KEY_SLOT_PRIMARY];
 
-	if (k && k->tx_ctr >= UDCO_PKTID_WARN && !k->swap_notified &&
+	if (k && at_load(&k->tx_ctr) >= UDCO_PKTID_WARN && !k->swap_notified &&
 	    dco->cbs.key_swap_needed) {
 		uint8_t key_id = k->key_id;
 
 		k->swap_notified = true;
+		pool_settle(u, p, true);
+		if (p->dead)
+			return;
 		dco->cbs.key_swap_needed(p->peer_id, key_id, dco->user_data);
 		if (p->dead)
 			return;
 	}
 
 	if (p->keepalive_interval > 0 && p->keys[LDCO_KEY_SLOT_PRIMARY] &&
-	    now - p->last_tx >= p->keepalive_interval)
+	    now - at_load(&p->last_tx) >= p->keepalive_interval)
 		keepalive_send(u, p);
 }
 
@@ -1326,6 +1436,14 @@ void udco_timers(struct ldco_context *dco, bool fired)
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
 
+/* 0, or -ECHILD in a fork()ed child: the workers stayed with its parent, and
+ * so did whoever holds the locks
+ */
+int udco_usable(const struct ldco_context *dco)
+{
+	return dco->udco && pool_forked(dco->udco) ? -ECHILD : 0;
+}
+
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, struct ldco_socket *sock,
 		  const struct sockaddr *remote,
@@ -1334,8 +1452,10 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 	struct udco *u = dco->udco;
 	struct udco_peer *p;
 	int socket_fd = sock->fd;
-	int slot = -1;
+	int slot = -1, ret = udco_usable(dco);
 
+	if (ret < 0)
+		return ret;
 	if (peer_by_id(u, peer_id))
 		return -EEXIST;
 
@@ -1383,8 +1503,14 @@ int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		p->has_vpn6 = true;
 	}
 	p->last_tx = p->last_rx = now_sec();
-	stage_flush(u, &u->rx);
+	ret = pool_peer_new(u, p);
+	if (ret < 0) {
+		free(p);
+		return ret;
+	}
+	table_lock(u);
 	u->peers[slot] = p;
+	table_unlock(u);
 	return 0;
 }
 
@@ -1394,6 +1520,8 @@ int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
 	if (keepalive_interval >= 0)
@@ -1406,12 +1534,15 @@ int udco_set_peer(struct ldco_context *dco, uint32_t peer_id,
 int udco_del_peer(struct ldco_context *dco, uint32_t peer_id)
 {
 	struct udco *u = dco->udco;
-	const struct udco_peer *p = peer_by_id(u, peer_id);
+	struct udco_peer *p = peer_by_id(u, peer_id);
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
 	udco_rx_flush(dco); /* what it received comes first */
-	peer_release(u, peer_slot(u, peer_id));
+	pool_settle(u, p, false);
+	peer_release(u, peer_slot(u, peer_id), true);
 	return 0;
 }
 
@@ -1450,8 +1581,10 @@ int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 	struct udco *u = dco->udco;
 	int alen = family == AF_INET ? 4 : 16;
 	uint8_t net[16];
-	int free_slot = -1, ret;
+	int free_slot = -1, ret = udco_usable(dco);
 
+	if (ret < 0)
+		return ret;
 	if (!peer_by_id(u, peer_id))
 		return -ENOENT;
 	ret = route_net(family, addr, prefixlen, net);
@@ -1463,8 +1596,9 @@ int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 		struct udco_route *r = &u->routes[i];
 
 		if (route_is(r, family, net, prefixlen)) {
-			stage_flush(u, &u->rx);
+			table_lock(u);
 			r->peer_id = peer_id;
+			table_unlock(u);
 			return 0;
 		}
 		if (!r->used && free_slot < 0)
@@ -1475,12 +1609,13 @@ int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 
 	struct udco_route *r = &u->routes[free_slot];
 
-	stage_flush(u, &u->rx);
+	table_lock(u);
 	r->used = true;
 	r->family = (uint8_t)family;
 	memcpy(r->addr, net, alen);
 	r->prefixlen = (uint8_t)prefixlen;
 	r->peer_id = peer_id;
+	table_unlock(u);
 	return 0;
 }
 
@@ -1489,8 +1624,10 @@ int udco_route_del(struct ldco_context *dco, uint32_t peer_id, int family,
 {
 	struct udco *u = dco->udco;
 	uint8_t net[16];
-	int ret = route_net(family, addr, prefixlen, net);
+	int ret = udco_usable(dco);
 
+	if (!ret)
+		ret = route_net(family, addr, prefixlen, net);
 	if (ret)
 		return ret;
 	/* only @peer_id's: the prefix may serve another peer by now */
@@ -1499,8 +1636,9 @@ int udco_route_del(struct ldco_context *dco, uint32_t peer_id, int family,
 
 		if (route_is(r, family, net, prefixlen) &&
 		    r->peer_id == peer_id) {
-			stage_flush(u, &u->rx);
+			table_lock(u);
 			r->used = false;
+			table_unlock(u);
 			return 0;
 		}
 	}
@@ -1512,10 +1650,13 @@ int udco_peer_set_router(struct ldco_context *dco, uint32_t peer_id,
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
-	udco_rx_flush(dco);
+	table_lock(dco->udco);
 	p->router = router;
+	table_unlock(dco->udco);
 	return 0;
 }
 
@@ -1525,6 +1666,8 @@ int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 	size_t alen = family == AF_INET ? 4 : 16;
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
 	if (family != AF_INET && family != AF_INET6)
@@ -1532,7 +1675,7 @@ int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 
 	bool on = local && peer && memcmp(local, peer, alen) != 0;
 
-	udco_rx_flush(dco);
+	table_lock(dco->udco);
 	if (family == AF_INET) {
 		p->snat4 = on;
 		if (on) {
@@ -1546,19 +1689,34 @@ int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 			memcpy(&p->snat6_peer, peer, alen);
 		}
 	}
+	table_unlock(dco->udco);
 	return 0;
 }
 
 static void stats_report(struct ldco_context *dco, const struct udco_peer *p)
 {
+	const struct ldco_peer_stats *from = &p->stats;
+	const struct ldco_peer_stats st = {
+		.link_rx_bytes = at_load(&from->link_rx_bytes),
+		.link_tx_bytes = at_load(&from->link_tx_bytes),
+		.link_rx_packets = at_load(&from->link_rx_packets),
+		.link_tx_packets = at_load(&from->link_tx_packets),
+		.vpn_rx_bytes = at_load(&from->vpn_rx_bytes),
+		.vpn_tx_bytes = at_load(&from->vpn_tx_bytes),
+		.vpn_rx_packets = at_load(&from->vpn_rx_packets),
+		.vpn_tx_packets = at_load(&from->vpn_tx_packets),
+	};
+
 	if (dco->cbs.peer_stats)
-		dco->cbs.peer_stats(p->peer_id, &p->stats, dco->user_data);
+		dco->cbs.peer_stats(p->peer_id, &st, dco->user_data);
 }
 
 int udco_get_peer_stats(struct ldco_context *dco, uint32_t peer_id)
 {
 	const struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
 	udco_rx_flush(dco);
@@ -1570,6 +1728,8 @@ int udco_get_all_peer_stats(struct ldco_context *dco)
 {
 	const struct udco *u = dco->udco;
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	udco_rx_flush(dco);
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
 		if (u->peers[i])
@@ -1581,8 +1741,8 @@ int udco_get_all_peer_stats(struct ldco_context *dco)
 /* Key management                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Put @k, or NULL, in @p's @slot.  What came in before is decrypted with the
- * key there first.
+/* Put @k, or NULL, in @p's @slot.  The key there is wiped on return, once what
+ * came before is decrypted or sent under it.
  */
 static void key_replace(struct udco *u, struct udco_peer *p,
 			ldco_key_slot_t slot, struct udco_key *k)
@@ -1590,7 +1750,10 @@ static void key_replace(struct udco *u, struct udco_peer *p,
 	struct udco_key *old = p->keys[slot];
 
 	stage_flush(u, &u->rx);
+	pool_tx_lock(p);
 	p->keys[slot] = k;
+	pool_tx_unlock(p);
+	pool_key_gone(u, p, old);
 	key_put(old);
 }
 
@@ -1603,13 +1766,15 @@ int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
 	struct udco *u = dco->udco;
 	struct udco_peer *p = peer_by_id(u, peer_id);
 	struct udco_key *k;
-	int ret;
+	int ret = udco_usable(dco);
 
+	if (ret < 0)
+		return ret;
 	if (!p)
 		return -ENOENT;
 	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
 		return -EINVAL;
-	ret = key_new(&k, key_id, cipher, encrypt_key, encrypt_key_len,
+	ret = key_new(&k, u->nctx, key_id, cipher, encrypt_key, encrypt_key_len,
 		      encrypt_nonce_tail, decrypt_key, decrypt_key_len,
 		      decrypt_nonce_tail);
 	if (ret < 0)
@@ -1624,11 +1789,15 @@ int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id)
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 	struct udco_key *tmp;
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
+	pool_tx_lock(p);
 	tmp = p->keys[LDCO_KEY_SLOT_PRIMARY];
 	p->keys[LDCO_KEY_SLOT_PRIMARY] = p->keys[LDCO_KEY_SLOT_SECONDARY];
 	p->keys[LDCO_KEY_SLOT_SECONDARY] = tmp;
+	pool_tx_unlock(p);
 	return 0;
 }
 
@@ -1637,6 +1806,8 @@ int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 {
 	struct udco_peer *p = peer_by_id(dco->udco, peer_id);
 
+	if (udco_usable(dco) < 0)
+		return -ECHILD;
 	if (!p)
 		return -ENOENT;
 	if (slot != LDCO_KEY_SLOT_PRIMARY && slot != LDCO_KEY_SLOT_SECONDARY)
@@ -1654,6 +1825,11 @@ struct udco_os *udco_os_of(const struct ldco_context *dco)
 	return dco->udco->os;
 }
 
+bool udco_threaded(const struct ldco_context *dco)
+{
+	return dco->udco->pool != NULL;
+}
+
 int udco_init(struct ldco_context *dco)
 {
 	struct udco *u = calloc(1, sizeof(*u));
@@ -1663,18 +1839,24 @@ int udco_init(struct ldco_context *dco)
 		return -ENOMEM;
 	dco->udco = u;
 	u->dco = dco;
-	u->tx.max = u->rx.max = 1;
+	u->nctx = u->tx.max = u->rx.max = 1;
 	u->txb = calloc(1, sizeof(*u->txb));
-	ret = u->txb ? 0 : -ENOMEM;
+	ret = u->txb ? pool_new(u) : -ENOMEM;
 	if (ret == 0)
 		ret = udco_os_init(dco, &u->os);
 	if (ret == 0) {
 		u->next_tick = u->armed = os_now_ms() + 1000;
 		udco_os_arm(u->os, 1000);
+		ret = pool_start(u);
 	}
 	if (ret < 0)
 		udco_free(dco);
 	return ret;
+}
+
+void udco_stop(struct ldco_context *dco)
+{
+	pool_stop(dco->udco);
 }
 
 void udco_free(struct ldco_context *dco)
@@ -1683,11 +1865,21 @@ void udco_free(struct ldco_context *dco)
 
 	if (!u)
 		return;
+	pool_stop(u);
 	udco_os_free(dco, u->os);
 	dco->udco = NULL;
+	if (pool_forked(u)) {
+		/* a worker may have been half-way through anything else */
+		for (int i = 0; i < UDCO_MAX_PEERS; i++)
+			for (int k = 0; u->peers[i] && k < 2; k++)
+				if (u->peers[i]->keys[k])
+					key_wipe(u->peers[i]->keys[k]);
+		return;
+	}
 	for (int i = 0; i < UDCO_MAX_PEERS; i++)
 		if (u->peers[i])
 			peer_put(u->peers[i]);
+	pool_free(u);
 	pkts_free(u->spare);
 	pkts_free(u->free_pkts);
 	batches_free(u->free_batches);

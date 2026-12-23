@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "udco_pktio.h"
 
@@ -47,6 +48,7 @@ static struct {
 	uint8_t *fill;
 	size_t fill_len;
 	bool refused; /* a packet did not fit: tx_ready is owed */
+	pid_t pid; /* whose crypto workers the engine has, or 0; atomic */
 } g_txq = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 void ldco_userspace_set_packet_io(const struct ldco_packet_io *io,
@@ -62,12 +64,15 @@ void ldco_userspace_set_packet_io(const struct ldco_packet_io *io,
 
 int ldco_userspace_tx(const uint8_t *pkt, size_t len)
 {
+	pid_t pid = __atomic_load_n(&g_txq.pid, __ATOMIC_ACQUIRE);
 	int ret = 0;
 
 	if (!pkt || len < 1)
 		return -EINVAL;
 	if (len > UDCO_MAX_PKT)
 		return -EMSGSIZE;
+	if (pid && pid != getpid())
+		return -ECHILD;
 
 	pthread_mutex_lock(&g_txq.lock);
 	if (!g_txq.wake) {
@@ -95,7 +100,7 @@ bool pktio_wanted(void)
 	return g_io_set;
 }
 
-int pktio_open(void (*wake)(void *arg), void *arg)
+int pktio_open(void (*wake)(void *arg), void *arg, bool workers)
 {
 	uint8_t *fill, *drain;
 
@@ -118,6 +123,7 @@ int pktio_open(void (*wake)(void *arg), void *arg)
 	g_txq.refused = false;
 	g_txq.wake_arg = arg;
 	g_txq.wake = wake;
+	__atomic_store_n(&g_txq.pid, workers ? getpid() : 0, __ATOMIC_RELEASE);
 	pthread_mutex_unlock(&g_txq.lock);
 	return 0;
 }
@@ -126,6 +132,7 @@ void pktio_close(void)
 {
 	pthread_mutex_lock(&g_txq.lock);
 	g_txq.wake = NULL;
+	__atomic_store_n(&g_txq.pid, 0, __ATOMIC_RELEASE);
 	free(g_txq.fill);
 	g_txq.fill = NULL;
 	g_txq.fill_len = 0;
