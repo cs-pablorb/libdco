@@ -261,6 +261,114 @@ void ldco_userspace_defer_tun(void);
  */
 int ldco_userspace_attach_tun_fd(int fd);
 
+/**
+ * ldco_userspace_set_workers - have threads do the userspace data plane
+ *
+ * Userspace backend only.  Contexts created from now on run @n crypto
+ * workers each, 0 to 64.  The default, 0, starts no thread: the thread that
+ * calls ldco_process_events() reads, encrypts, sends, decrypts and writes
+ * every packet.
+ *
+ * Workers help where one CPU is the limit: with many busy peers, or on a CPU
+ * without AES instructions.  A single busy peer on a CPU that has them gains
+ * less, and nothing past 2 workers.  A packet costs more CPU time with
+ * workers than without, and can wait longer under load.  Two threads more
+ * come with them, a reader for the tun and a sender for sockets that are
+ * full, so leave them CPUs.
+ *
+ * The rest of the API stays as it is: calls come from one thread, and every
+ * callback runs on it, from inside ldco_process_events().  A peer's packets
+ * still leave and arrive in order; those of different peers may pass each
+ * other.  Peer statistics count a packet once it is sent or delivered, so
+ * those still queued are missing from them.
+ *
+ * Calls that change what queued packets depend on wait for them.  A change to
+ * the peers, routes, router or source NAT waits until the packets received
+ * before are decrypted and checked, which takes as long as the workers need
+ * for what is queued.  ldco_del_peer(), ldco_del_key(), ldco_new_key() on a
+ * slot in use, and ldco_free() also have the packets queued before sent.  If
+ * the socket is full they wait for it, for up to a second and not again right
+ * after, and then drop the rest; ldco_free() has a second of its own, and an
+ * expired peer's packets are dropped at once.  They never run a wire filter:
+ * what is queued for its tx then is dropped.
+ *
+ * A peer whose socket stays full does not hold up those on other sockets for
+ * longer than some 20 ms.  After that it keeps its last 128 packets, and drops
+ * others.  ldco_process_events() does not wait for a full socket, with two
+ * exceptions, as without workers: a peer with a wire filter, and
+ * ldco_socket_send() or a filter's own packets.
+ *
+ * fork(): a child has no workers.  There the calls that would need them fail
+ * with -ECHILD (those that open a socket return NULL with errno ECHILD):
+ * ldco_process_events(), ldco_userspace_tx(), ldco_userspace_attach_tun_fd(),
+ * those on peers, keys and routes, and those that open, close, filter or send
+ * on a socket.  ldco_free() closes the child's descriptors, wipes its peers'
+ * keys and leaks the memory, with the packets in it.  Fork before ldco_new()
+ * to use libdco in a child.  Without workers nothing of this applies.
+ *
+ * @n  workers.  Not on Windows, where only 0 is accepted
+ *
+ * @return  0 on success, -EINVAL when @n is out of range, -EOPNOTSUPP where
+ *          there are no workers
+ */
+int ldco_userspace_set_workers(int n);
+
+#ifndef _WIN32
+/**
+ * struct ldco_packet_io - the tunnel as callbacks instead of a tun fd
+ *
+ * For an embedder whose system hands it packets rather than a descriptor,
+ * such as a NetworkExtension packet tunnel provider on Darwin.  All three
+ * run on the thread that calls ldco_process_events(), from inside it.
+ *
+ * @rx        a decrypted IP packet for the tunnel; @pkt is only valid during
+ *            the call.  Required.
+ * @rx_done   the event pass that called @rx is over: the time to hand the
+ *            packets gathered since the last @rx_done to the system in one
+ *            go.  May be NULL.
+ * @tx_ready  ldco_userspace_tx() returned -EAGAIN since the queue was last
+ *            emptied, and there is room again.  May be NULL.
+ */
+struct ldco_packet_io {
+	void (*rx)(const uint8_t *pkt, size_t len, void *user_data);
+	void (*rx_done)(void *user_data);
+	void (*tx_ready)(void *user_data);
+};
+
+/**
+ * ldco_userspace_set_packet_io - run the userspace data plane without a tun
+ *
+ * Userspace backend only, not on Windows.  Call before ldco_new(): every
+ * userspace engine created from then on exchanges the tunnel's packets
+ * through @io instead of a tun device, takes no tun fd
+ * (ldco_userspace_attach_tun_fd() is -EBUSY, or -EOPNOTSUPP on Darwin,
+ * which never takes one) and leaves addresses, routes and MTU to the
+ * embedder.  Each engine keeps a copy of @io and @user_data, so a later
+ * call changes nothing for an engine already up.  NULL goes back to a tun
+ * device for the engines created next.
+ *
+ * Process-global, as the tun fd is: one engine per process.  ldco_new()
+ * fails with EBUSY while another engine is up on the packet interface.
+ */
+void ldco_userspace_set_packet_io(const struct ldco_packet_io *io,
+				  void *user_data);
+
+/**
+ * ldco_userspace_tx - hand the engine an IP packet to encrypt and send
+ *
+ * The packet interface's other direction.  @pkt is copied into a queue the
+ * engine empties on its next event pass, which this call triggers: the fd
+ * from ldco_get_fd() becomes readable.  May be called from any thread, also
+ * while another one creates, runs or frees the engine.
+ *
+ * @return  0 on success; -EAGAIN when the queue is full: the packet was not
+ *          taken, and tx_ready is called once there is room; -ENODEV when
+ *          no engine with a packet interface is up; -EMSGSIZE for a packet
+ *          over 4096 bytes; -EINVAL for none
+ */
+int ldco_userspace_tx(const uint8_t *pkt, size_t len);
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Lifecycle                                                            */
 /* ------------------------------------------------------------------ */
@@ -283,6 +391,17 @@ int ldco_userspace_attach_tun_fd(int fd);
 ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		       const struct ldco_callbacks *cbs, void *user_data);
 
+/**
+ * ldco_new_userspace - as ldco_new(), on the userspace backend
+ *
+ * Whatever LIBDCO_BACKEND says: for a consumer that needs udco, e.g. for a
+ * wire filter (ldco_socket_set_wire()).  On Windows the backend is one per
+ * process: EBUSY once the process has used ovpn-dco-win.
+ */
+ldco_context_t *ldco_new_userspace(const char *ifname, ldco_mode_t mode,
+				   const struct ldco_callbacks *cbs,
+				   void *user_data);
+
 #ifdef _WIN32
 /**
  * ldco_new_handle - initialise the library on an adapter opened elsewhere
@@ -297,6 +416,10 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
  *
  * libdco does not learn which adapter @dev is: ldco_get_ifname() returns
  * "" and ldco_get_ifindex() 0.  The process that opened it knows.
+ *
+ * The userspace backend (LIBDCO_BACKEND=userspace) puts @dev in packet
+ * mode: the adapter's packets come to libdco, which
+ * encrypts them and sends them over its own sockets.
  *
  * @return  allocated handle on success; NULL on failure with errno set:
  *          EINVAL if @dev is not an overlapped ovpn-dco device handle,
@@ -341,7 +464,23 @@ typedef int ldco_wait_handle_t;
  *
  * @return  the fd or HANDLE; -1 (Linux) or NULL (Windows) on error
  */
-ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco);
+ldco_wait_handle_t ldco_get_wait_handle(const ldco_context_t *dco);
+
+/* Most handles ldco_get_wait_handles() returns */
+#define LDCO_MAX_WAIT_HANDLES 8
+
+/**
+ * ldco_get_wait_handles - return everything to wait on for library events
+ *
+ * ldco_get_wait_handle() first, then what the backend has besides: the
+ * userspace backend on Windows waits on its reads from the adapter.  Call
+ * ldco_process_events() when any of them fires.
+ *
+ * @return  how many were stored in @handles; -EINVAL, or -ENOBUFS if more
+ *          than @max are needed
+ */
+int ldco_get_wait_handles(const ldco_context_t *dco,
+			  ldco_wait_handle_t *handles, int max);
 
 /**
  * ldco_get_fd - return the file descriptor to poll for library events
@@ -356,7 +495,7 @@ ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco);
  *
  * @return  fd ≥ 0, or -1 on error (always -1 on Windows)
  */
-int ldco_get_fd(ldco_context_t *dco);
+int ldco_get_fd(const ldco_context_t *dco);
 
 /**
  * ldco_get_ifname - return the name of the interface
@@ -364,7 +503,7 @@ int ldco_get_fd(ldco_context_t *dco);
  * The name given to ldco_new() on Linux; on Windows, the friendly name of
  * the adapter ldco_new() opened (UTF-8).  Valid until ldco_free().
  */
-const char *ldco_get_ifname(ldco_context_t *dco);
+const char *ldco_get_ifname(const ldco_context_t *dco);
 
 /**
  * ldco_get_ifindex - return the interface index of the interface
@@ -375,7 +514,7 @@ const char *ldco_get_ifname(ldco_context_t *dco);
  *
  * @return  the index, or 0 if unknown
  */
-unsigned int ldco_get_ifindex(ldco_context_t *dco);
+unsigned int ldco_get_ifindex(const ldco_context_t *dco);
 
 /**
  * ldco_process_events - read and dispatch pending events
@@ -386,7 +525,9 @@ unsigned int ldco_get_ifindex(ldco_context_t *dco);
  *
  * @return  0 on success; negative errno on a fatal error, or on a receive
  *          error on an owned socket (the other sockets are still drained);
- *          -EBUSY when called from within a callback
+ *          -EBUSY when called from within a callback; -ENODEV on Windows
+ *          once the adapter is gone, which leaves the context without a
+ *          tunnel
  */
 int ldco_process_events(ldco_context_t *dco);
 
@@ -411,8 +552,9 @@ int ldco_process_events(ldco_context_t *dco);
  * prefix and keeps one ordered send queue per connection, so the
  * consumer only ever sees whole packets.
  *
- * Windows (ovpn-dco-win): owned UDP sockets are the only transport, and
- * ldco_tcp_listen() and ldco_tcp_connect() fail with EOPNOTSUPP.  The
+ * Windows, ovpn-dco-win backend: owned UDP sockets are the only transport,
+ * and ldco_tcp_listen() and ldco_tcp_connect() fail with EOPNOTSUPP (udco
+ * on Windows has TCP too).  The
  * driver creates each socket and carries its control packets over the
  * device handle; there is no fd, so socket_created never fires and @bufsize
  * is ignored.  The driver's own limit on open sockets (OVPN_MP_MAX_SOCKETS
@@ -517,6 +659,180 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
 		     socklen_t dstlen);
 
 /* ------------------------------------------------------------------ */
+/* Wire filters                                                         */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A wire filter sees each packet an owned socket sends (after encryption)
+ * or receives (before anything else); over TCP, without the length prefix.
+ * It may rewrite, grow, drop, redirect or keep them, and send or deliver
+ * its own.  Userspace backend only.
+ *
+ * A filter is trusted code, next to the keys, and its rx parses what
+ * anyone sends, before authentication: it bounds what it keeps and what it
+ * answers.  Obfuscation is not authentication.
+ *
+ * Everything runs from inside ldco_process_events().  p->data is libdco's
+ * buffer, reused after the callback: a filter keeping a packet copies it.
+ * What tx and rx hand back must lie inside the buffer offered, grown by at
+ * most max_overhead, with an address; else it is dropped.  A delivery from
+ * rx is queued until rx returns (control_rx never nests); a send from tx
+ * goes before the packet.  Link counters count what is sent and what rx
+ * passed on.
+ */
+
+/** What a filter decides for a packet */
+enum ldco_wire_verdict {
+	LDCO_WIRE_PASS, /**< send or deliver it, as the filter left it */
+	LDCO_WIRE_DROP, /**< discard it */
+	LDCO_WIRE_STOLEN, /**< the filter keeps it, to send or deliver later */
+};
+
+/** The most bytes a filter may add to a packet */
+#define LDCO_WIRE_MAX_OVERHEAD 256
+
+/** No peer to count a packet on */
+#define LDCO_WIRE_NO_PEER UINT32_MAX
+
+/** One wire packet, in a buffer with room around it */
+struct ldco_wire_pkt {
+	/** may move within the buffer */
+	uint8_t *data;
+	size_t len;
+	/**
+	 * Free bytes before data and after data + len.  tx: at least
+	 * max_overhead in all.  rx: both 0, the packet lies in a receive
+	 * buffer next to others: it may shrink, not grow.
+	 */
+	size_t headroom, tailroom;
+	/**
+	 * tx: the destination; rx: the source.  The filter may rewrite it:
+	 * to a relay on the way out, back to the peer's on the way in
+	 * (roaming and control_rx see what rx leaves).  Ignored over TCP.
+	 */
+	struct sockaddr_storage addr;
+	socklen_t addrlen;
+	ldco_socket_t *sock;
+	/** tx only: a data packet, else a control one */
+	int is_data;
+	/**
+	 * tx, data: the peer it belongs to, for ldco_wire_send() if the
+	 * filter keeps it.  LDCO_WIRE_NO_PEER on control packets and on rx.
+	 */
+	uint32_t peer_id;
+};
+
+/** A filter: libdco copies it */
+struct ldco_wire_ops {
+	/** sizeof(struct ldco_wire_ops): another is refused */
+	size_t size;
+	/** the most bytes tx adds to one packet, at most
+	 *  LDCO_WIRE_MAX_OVERHEAD */
+	size_t max_overhead;
+	/**
+	 * A UDP socket or a dialed TCP connection starts using the filter, or
+	 * a connection its listener accepted: set *@user to the state the
+	 * other callbacks get for it (NULL is one) and return 0, or a
+	 * negative errno to refuse, which ldco_socket_set_wire() returns, or
+	 * which closes the accepted connection.  @attach_user is what
+	 * ldco_socket_set_wire() got.  NULL: the state is @attach_user.
+	 */
+	int (*attach)(ldco_socket_t *sock, void *attach_user, void **user);
+	/** Either may be NULL: that direction passes untouched */
+	enum ldco_wire_verdict (*tx)(struct ldco_wire_pkt *p, void *user);
+	enum ldco_wire_verdict (*rx)(struct ldco_wire_pkt *p, void *user);
+	/**
+	 * Called within about a second of attach, then once the deadline it
+	 * returned has passed: the milliseconds until the next call, or -1
+	 * for about a second.  0 counts as 1.  Missed deadlines give one
+	 * call.  May be NULL.
+	 */
+	int (*tick)(void *user);
+	/** Once per attach: the socket closed or the filter replaced */
+	void (*detach)(void *user);
+};
+
+/**
+ * ldco_socket_set_wire - attach a filter to an owned socket
+ *
+ * Before the socket carries traffic: a datagram still waiting in the
+ * kernel's queue is filtered.  With a filter, ldco_socket_send() takes
+ * packets of up to 4120 bytes.  Connections a TCP listener accepts inherit
+ * its filter, each with its own attach.  libdco copies @ops.  NULL @ops
+ * removes the filter.
+ *
+ * @return  0; -EOPNOTSUPP on a kernel backend; -EBUSY once libdco sent on
+ *          the socket or handled a packet it received; -EINVAL for a
+ *          max_overhead above LDCO_WIRE_MAX_OVERHEAD or an ops->size
+ *          other than libdco's; attach's error; -EBADF if attach closed
+ *          the socket
+ */
+int ldco_socket_set_wire(ldco_context_t *dco, ldco_socket_t *sock,
+			 const struct ldco_wire_ops *ops, void *user);
+
+/**
+ * ldco_socket_wire_overhead - the filter's max_overhead on @sock, or 0
+ *
+ * Room the tunnel's packets and the control packets lose to the filter.
+ */
+size_t ldco_socket_wire_overhead(const ldco_socket_t *sock);
+
+/**
+ * ldco_wire_send - send a packet the filter made or kept, past its tx
+ *
+ * @peer_id is the peer whose link counters it goes on (a kept data packet
+ * sent later), or LDCO_WIRE_NO_PEER (the filter's own packets).  @dst is
+ * required on UDP, ignored on TCP.
+ *
+ * Over TCP a packet without a peer is never dropped for congestion: a
+ * filter bounds what it sends.
+ *
+ * @return  0; -EBADF for a socket not open; -EOPNOTSUPP on a kernel
+ *          backend; -EINVAL for a listener or a missing @dst; -EMSGSIZE
+ *          for an empty packet or one over 65535 bytes; on TCP as
+ *          ldco_socket_send()
+ */
+int ldco_wire_send(ldco_context_t *dco, ldco_socket_t *sock, uint32_t peer_id,
+		   const uint8_t *pkt, size_t len, const struct sockaddr *dst,
+		   socklen_t dstlen);
+
+/**
+ * ldco_wire_deliver - handle a packet the filter recovered, past its rx
+ *
+ * As if just received on @sock from @src: data to the engine, control to
+ * control_rx.  Outside a pass it is queued for the next one, which it
+ * triggers.
+ *
+ * @return  0; -EBADF for a socket not open; -EOPNOTSUPP on a kernel
+ *          backend; -EINVAL for a listener or, on UDP, a missing or bad
+ *          @src; -EMSGSIZE for an empty packet or one over 65535 bytes;
+ *          -ENOBUFS when too many wait
+ */
+int ldco_wire_deliver(ldco_context_t *dco, ldco_socket_t *sock,
+		      const uint8_t *pkt, size_t len,
+		      const struct sockaddr *src, socklen_t srclen);
+
+/**
+ * The calls a filter makes back into libdco, as a table: an embedder that
+ * loads filters as plugins hands it over, and the plugin never links
+ * libdco (a Windows DLL cannot import from the program that loads it, and
+ * a static libdco exports nothing).
+ */
+struct ldco_wire_host {
+	size_t size; /**< sizeof(struct ldco_wire_host) */
+	int (*send)(ldco_context_t *dco, ldco_socket_t *sock, uint32_t peer_id,
+		    const uint8_t *pkt, size_t len, const struct sockaddr *dst,
+		    socklen_t dstlen);
+	int (*deliver)(ldco_context_t *dco, ldco_socket_t *sock,
+		       const uint8_t *pkt, size_t len,
+		       const struct sockaddr *src, socklen_t srclen);
+	ldco_context_t *(*socket_context)(const ldco_socket_t *sock);
+};
+
+/** ldco_wire_host - the table, valid for the life of the process */
+const struct ldco_wire_host *ldco_wire_host(void);
+
+/* ------------------------------------------------------------------ */
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -556,7 +872,9 @@ int ldco_socket_send(ldco_context_t *dco, ldco_socket_t *sock,
  *          of another context, a listener, or a missing or extra @remote;
  *          on a TCP connection, -ENOTCONN when it is not up or is gone,
  *          -EBUSY when it already carries a peer, -ETIMEDOUT when its
- *          send queue could not be sent)
+ *          send queue could not be sent; -EOPNOTSUPP when @rx_id is not
+ *          @peer_id and the kernel cannot match an rx_id: mainline ovpn
+ *          cannot)
  */
 int ldco_new_peer(ldco_context_t *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, ldco_socket_t *sock,
@@ -591,8 +909,8 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id);
  * redirect-gateway, a network behind a mesh peer — are reached, in mesh
  * and multi-server setups as well as a single client.  Exactly one of
  * @dst4 / @dst6 must be non-NULL.  A peer's own VPN address is an implicit
- * host route and need not be added.  Entries are removed automatically
- * when their peer is deleted.
+ * host route and need not be added.  Entries are removed by
+ * ldco_route_del(), and automatically when their peer is deleted.
  *
  * Userspace backend and Windows: the Linux kernel backend resolves routes
  * through the system routing table (install the route with the peer's VPN
@@ -604,6 +922,39 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id);
 int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		  const struct in_addr *dst4, const struct in6_addr *dst6,
 		  int prefixlen);
+
+/**
+ * ldco_route_del - remove a prefix that ldco_route_add() mapped to a peer
+ *
+ * Removes @peer_id's entry for @dst4/@dst6 (a /@prefixlen prefix, exactly
+ * one non-NULL), leaving the peer and its other entries alone.  An entry
+ * for the same prefix that now serves another peer is not touched.
+ *
+ * As ldco_route_add(), a no-op returning 0 on the Linux kernel backend; on
+ * Windows it removes the driver iroute (OVPN_IOCTL_MP_DEL_IROUTE).
+ *
+ * @return  0 on success, -ENOENT when @peer_id has no such entry (userspace
+ *          backend), negative errno on other failures
+ */
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen);
+
+/**
+ * ldco_peer_set_router - whether a lone peer routes every address
+ *
+ * In multi-peer mode a peer stands for its VPN addresses and routes only:
+ * other sources from it are dropped, other destinations not sent to it.
+ * @router 1 makes a peer, while it is the only one, stand for every
+ * address no peer serves, as a client needs from the server it pulled.
+ * Peers start with @router 0.
+ *
+ * Userspace backend only: the kernel and Windows driver backends check
+ * against the system routes, so this is a no-op there and returns 0.
+ *
+ * @return  0 on success, -ENOENT for an unknown @peer_id
+ */
+int ldco_peer_set_router(ldco_context_t *dco, uint32_t peer_id, int router);
 
 /**
  * ldco_peer_set_snat - static per-peer source-NAT for a single-address tun
@@ -710,9 +1061,10 @@ int ldco_is_available(void);
  * ldco_is_userspace - report whether the userspace (udco) backend is active
  *
  * @return  1 if this context runs the in-process userspace data plane,
- *          0 for the kernel backend
+ *          0 for the kernel backend.  On Windows, where the process picks
+ *          one backend for every context, @dco may be NULL.
  */
-int ldco_is_userspace(ldco_context_t *dco);
+int ldco_is_userspace(const ldco_context_t *dco);
 
 /**
  * ldco_get_version - return a string identifying the kernel module version

@@ -2,8 +2,9 @@
 #ifndef LDCO_PRIVATE_H
 #define LDCO_PRIVATE_H
 
-#include <net/if.h>
 #include <stdbool.h>
+
+#include "ldco_os.h"
 
 /*
  * LIBDCO_USERSPACE_ONLY builds the library without the kernel/netlink
@@ -101,6 +102,11 @@ struct ldco_socket {
 	bool dead_reported; /* socket_closed has fired */
 	int dead_err; /* for socket_closed: 0 or a negative errno */
 	bool want_write; /* EPOLLOUT armed: queued bytes await the socket */
+	bool tx_deferred; /* data packets queued for the end of the pass */
+#ifdef _WIN32
+	int connect_err; /* the connect's outcome, from FD_CONNECT */
+	bool rx_more; /* the read budget ran out: read again next pass */
+#endif
 	struct sockaddr_storage remote;
 	socklen_t remote_len;
 	/* RX: the stream is gathered here and cut into whole packets */
@@ -109,6 +115,32 @@ struct ldco_socket {
 	/* TX: framed bytes [txoff, txlen) await the socket */
 	uint8_t *txbuf;
 	size_t txcap, txoff, txlen;
+
+	/* wire filter (wire.c) */
+	unsigned int gen; /* bumped at each open: a queued packet's check */
+	bool carried; /* sent or handled a packet: too late for a filter */
+	bool has_wire;
+	struct ldco_wire_ops wire; /* zeroed past what the filter knows */
+	void *wire_attach_user; /* given to attach(), also when accepted */
+	void *wire_user; /* attach()'s state */
+	int64_t wire_due; /* next tick, os_now_ms(); INT64_MAX: none */
+};
+
+/* A data packet: UDCO_HDR_SIZE + UDCO_MAX_PKT */
+#define LDCO_WIRE_PKT_MAX (24 + 4096)
+/* A buffer a filter's tx gets: room for max_overhead either side */
+#define LDCO_WIRE_BUF (LDCO_WIRE_MAX_OVERHEAD + LDCO_WIRE_PKT_MAX + \
+		       LDCO_WIRE_MAX_OVERHEAD)
+
+/* A packet ldco_wire_deliver() queued */
+struct ldco_wire_queued {
+	struct ldco_wire_queued *next;
+	struct ldco_socket *s;
+	unsigned int gen;
+	struct sockaddr_storage src;
+	socklen_t srclen;
+	size_t len;
+	uint8_t pkt[];
 };
 
 /* Which owned socket a peer was created on (ldco_new_peer) */
@@ -129,6 +161,10 @@ struct ldco_context {
 	unsigned int ifindex;
 
 	int status; /* drives synchronous cmd completion: 1 = pending   */
+	/* the attribute the kernel refused, in the last request, as one it
+	 * does not know: its offset from the request's header; 0 = none.
+	 * Valid until the next request; read by ldco_backend_new_peer() */
+	uint32_t unknown_attr;
 	bool locked; /* re-entrancy guard: set while inside nl_recvmsgs() */
 	bool draining; /* re-entrancy guard for ldco_drain_pending()         */
 
@@ -150,8 +186,8 @@ struct ldco_context {
 	 */
 	struct udco *udco;
 
-	/* Event loop (socket.c): ev_fd is the epoll set ldco_get_fd()
-	 * returns.  It holds the backend's own fd (the netlink socket, or
+	/* Event loop on Linux (socket_linux.c): ev_fd is the epoll set
+	 * ldco_get_fd() returns.  It holds the backend's own fd (the netlink socket, or
 	 * udco's epoll set) and every owned transport socket.
 	 */
 	int ev_fd;
@@ -163,7 +199,19 @@ struct ldco_context {
 	 * with when out of descriptors
 	 */
 	int spare_fd;
+#ifdef _WIN32
+	/* Windows: no epoll.  Every owned socket (WSAEventSelect), the
+	 * backend and a dead TCP connection set this manual-reset event,
+	 * which ldco_get_wait_handle() returns
+	 */
+	HANDLE ev;
+#endif
 	bool in_events; /* inside ldco_events_run(): defer socket frees */
+	unsigned int wire_depth; /* inside rx or a dispatch: queue deliveries */
+	bool in_wire_tx; /* inside a filter's tx */
+	struct ldco_wire_queued *wireq, *wireq_tail;
+	unsigned int wireq_len;
+	bool tcp_deferred; /* a TCP socket has tx_deferred set */
 	struct ldco_socket socks[LDCO_MAX_SOCKETS];
 	struct ldco_peer_sock *peer_socks; /* unordered */
 	unsigned int n_peer_socks, cap_peer_socks;
@@ -173,13 +221,13 @@ struct ldco_context {
 /* Shared internal helpers (implemented in dco.c)                       */
 /* ------------------------------------------------------------------ */
 
-/* socket.c: owned transport sockets and the event loop that drains them */
+/* socket.c and its platform half: owned transport sockets and the event
+ * loop that drains them
+ */
 int ldco_events_init(struct ldco_context *dco, int backend_fd);
 void ldco_events_free(struct ldco_context *dco);
 /* A peer is gone, by ldco_del_peer() or the backend: its socket is free */
 void ldco_sock_peer_gone(struct ldco_context *dco, uint32_t peer_id);
-/* Frame @pkt and queue it on TCP connection @s: 0, or a negative errno */
-int ldco_tcp_queue(struct ldco_socket *s, const uint8_t *pkt, size_t len);
 /* Register @peer_id with the backend on socket @s (dco.c, the shims) */
 int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 			  uint32_t tx_id, uint32_t rx_id, struct ldco_socket *s,
@@ -189,9 +237,73 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 			  const struct in6_addr *vpn_ipv6);
 int ldco_events_run(struct ldco_context *dco,
 		    int (*backend_process)(struct ldco_context *dco));
+/* A packet off @s: data to the engine, control to control_rx */
+void ldco_sock_dispatch(struct ldco_socket *s, const uint8_t *pkt, size_t len,
+			const struct sockaddr *src, socklen_t srclen);
+/* Queue a framed packet on TCP connection @s; @data may be dropped when
+ * congested.  Sent now, or at the end of the pass for deferred data */
+int ldco_tcp_queue_pkt(struct ldco_socket *s, const uint8_t *pkt, size_t len,
+		       bool data);
+
+/* wire.c: wire filters */
+/* Run @s's tx on @p, in @buf of @cap bytes, @len long when offered */
+enum ldco_wire_verdict wire_tx(struct ldco_socket *s, struct ldco_wire_pkt *p,
+			       const uint8_t *buf, size_t cap, size_t len);
+/* A packet off @s through its rx, then dispatched */
+void wire_rx(struct ldco_socket *s, uint8_t *pkt, size_t len,
+	     const struct sockaddr *src, socklen_t srclen);
+/* @l's filter on @conn, which it accepted: 0, or attach()'s error */
+int wire_inherit(const struct ldco_socket *l, struct ldco_socket *conn);
+/* @s closes: its filter goes */
+void wire_detach(struct ldco_socket *s);
+/* Handle what ldco_wire_deliver() queued */
+void wire_drain(struct ldco_context *dco);
+void wire_queue_free(struct ldco_context *dco);
+/* Run the ticks due at @now: the earliest deadline left, or INT64_MAX */
+int64_t wire_ticks(struct ldco_context *dco, int64_t now);
+
+/*
+ * socket.c's platform half (socket_linux.c, socket_win.c).  Socket
+ * events are in epoll's bits everywhere.
+ */
+struct ldco_ev {
+	struct ldco_socket *s;
+	uint32_t events;
+};
+
+void ev_free(struct ldco_context *dco);
+/* Watch @fd, the socket of @s, for @events: 0, or -1 with errno set */
+int ev_watch(struct ldco_context *dco, const struct ldco_socket *s, int fd,
+	     uint32_t events);
+void ev_unwatch(struct ldco_context *dco, int fd);
+/* Watch @s for writability or stop: 0, or -1 */
+int ev_set_write(struct ldco_socket *s, bool want);
+/* Wake the consumer for a pass */
+void ev_wake(struct ldco_context *dco);
+/* @s has more to read than the pass's budget took */
+void ev_read_more(struct ldco_socket *s);
+/* What happened since the last pass: the sockets with events in @out, at
+ * most LDCO_MAX_SOCKETS, and whether the backend has work in *@backend.
+ * How many sockets, or -errno */
+int ev_poll(struct ldco_context *dco, struct ldco_ev *out, bool *backend);
+/* The errno a finished connect on @s ended with, 0 if it connected */
+int ev_connect_err(const struct ldco_socket *s);
+/* Handles to wait on besides ldco_get_wait_handle()'s, at most @max */
+int ev_wait_handles(const struct ldco_context *dco, ldco_wait_handle_t *h,
+		    int max);
+/* @dco has a listener */
+void sock_listening(struct ldco_context *dco);
+/* Out of descriptors: refuse one connection pending on @l, if any */
+bool sock_refuse_one(struct ldco_socket *l);
+void sock_set_buffers(int fd, int size);
+/* A new UDP socket of @dco */
+void sock_udp_setup(const struct ldco_context *dco, int fd);
+/* Until @fd can take more, at most @ms: 0, or -errno */
+int sock_wait_writable(int fd, int ms);
+unsigned int sock_ifindex(const char *ifname);
 
 #ifndef LIBDCO_USERSPACE_ONLY
-struct nl_msg *ldco_nlmsg_create(struct ldco_context *dco, uint8_t cmd);
+struct nl_msg *ldco_nlmsg_create(const struct ldco_context *dco, uint8_t cmd);
 int ldco_nl_msg_send(struct ldco_context *dco, struct nl_msg *msg,
 		    const char *prefix);
 int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
@@ -202,8 +314,29 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
 /* ------------------------------------------------------------------ */
 
 int udco_init(struct ldco_context *dco);
+/* End the crypto workers, before the owned sockets close */
+void udco_stop(struct ldco_context *dco);
 void udco_free(struct ldco_context *dco);
-int udco_get_fd(struct ldco_context *dco);
+/* 0, or -ECHILD in a fork()ed child, whose parent kept the crypto workers */
+int udco_usable(const struct ldco_context *dco);
+/* Decrypt what udco_rx() staged, or have the crypto workers do it */
+void udco_rx_flush(struct ldco_context *dco);
+/* Deliver what @s brought in, before its closure is reported */
+void udco_sock_settle(struct ldco_context *dco, const struct ldco_socket *s);
+/* Deliver what came before a control packet from @src on @s, before
+ * control_rx sees that; false if @s closed meanwhile
+ */
+bool udco_ctl_settle(struct ldco_context *dco, const struct ldco_socket *s,
+		     const struct sockaddr *src);
+int udco_get_fd(const struct ldco_context *dco);
+#ifdef _WIN32
+/* Run the tun over @dev, an ovpn-dco-win device; takes @dev */
+int udco_attach_dev(struct ldco_context *dco, HANDLE dev);
+/* The tun's own handles to wait on, at most @max: how many */
+int udco_wait_handles(const struct ldco_context *dco, HANDLE *h, int max);
+#endif
+/* Send what the pass queued, to peers and to the tun */
+void udco_flush(struct ldco_context *dco);
 int udco_process_events(struct ldco_context *dco);
 int udco_new_peer(struct ldco_context *dco, uint32_t peer_id, uint32_t tx_id,
 		  uint32_t rx_id, struct ldco_socket *sock,
@@ -223,17 +356,22 @@ int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
 int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id);
 int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 		 ldco_key_slot_t slot);
+/* Stage a data packet; udco_flush() at the latest handles it */
 int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	    size_t len, const struct sockaddr *src, socklen_t srclen);
-/* A drained datagram that is not a data packet, for udco_rx_socket() */
-typedef void (*udco_control_cb)(int socket_fd, const uint8_t *pkt, size_t len,
-				const struct sockaddr *src, socklen_t srclen,
-				void *user_data);
-int udco_rx_socket(struct ldco_context *dco, int socket_fd,
-		   udco_control_cb on_control, void *user_data);
+/* Drain UDP socket @s: data to the engine, control to control_rx */
+int udco_rx_socket(struct ldco_socket *s);
+int udco_route_del(struct ldco_context *dco, uint32_t peer_id, int family,
+		   const uint8_t *addr, int prefixlen);
 int udco_route_add(struct ldco_context *dco, uint32_t peer_id, int family,
 		   const uint8_t *addr, int prefixlen);
+int udco_peer_set_router(struct ldco_context *dco, uint32_t peer_id,
+			 bool router);
 int udco_peer_set_snat(struct ldco_context *dco, uint32_t peer_id, int family,
 		       const uint8_t *local, const uint8_t *peer);
+/* Send @pkt from @s as it is: data, on @peer_id's counters, unless NO_PEER */
+int udco_wire_xmit(struct ldco_context *dco, struct ldco_socket *s,
+		   uint32_t peer_id, const uint8_t *pkt, size_t len,
+		   const struct sockaddr *dst, socklen_t dstlen);
 
 #endif /* LDCO_PRIVATE_H */

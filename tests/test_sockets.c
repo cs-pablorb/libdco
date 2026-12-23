@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "libdco.h"
+#include "workers.h"
 
 static int failures;
 
@@ -185,7 +186,7 @@ static ldco_context_t *new_ctx(struct state *st)
 }
 
 /* The port @s is bound to */
-static uint16_t bound_port(ldco_socket_t *s)
+static uint16_t bound_port(const ldco_socket_t *s)
 {
 	struct sockaddr_storage ss;
 	socklen_t sl = sizeof(ss);
@@ -413,7 +414,7 @@ static void test_exhaustion(void)
 	CHECK(errno == EMFILE);
 
 	CHECK(ldco_socket_close(dco, socks[7]) == 0);
-	ldco_socket_t *again = ldco_udp_open(dco, 0, 0);
+	const ldco_socket_t *again = ldco_udp_open(dco, 0, 0);
 
 	CHECK(again == socks[7]); /* the freed slot */
 	ldco_free(dco);
@@ -523,7 +524,7 @@ static void test_nested_events(void)
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
 	ldco_socket_t *a = ldco_udp_open(dco, 0, 0);
-	ldco_socket_t *b = ldco_udp_open(dco, 0, 0);
+	const ldco_socket_t *b = ldco_udp_open(dco, 0, 0);
 
 	CHECK(a && b);
 	if (!a || !b)
@@ -570,12 +571,12 @@ static void test_free_closes(void)
 /* ------------------------------------------------------------------ */
 
 /* A plain (not library-owned) TCP client connected to @listener */
-static int raw_connect(ldco_socket_t *listener)
+static int raw_connect(const ldco_socket_t *listener)
 {
 	struct sockaddr_storage dst;
 	socklen_t dl = loopback(ldco_socket_family(listener),
 				bound_port(listener), &dst);
-	int fd = socket(dst.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int fd = socket(dst.ss_family, SOCK_STREAM, 0);
 
 	if (fd < 0)
 		return -1;
@@ -601,6 +602,25 @@ static uint16_t fd_port(int fd)
 static bool raw_write(int fd, const void *buf, size_t len)
 {
 	return write(fd, buf, len) == (ssize_t)len;
+}
+
+/* Write to non-blocking socket @fd as much as it takes of a stream of
+ * @total bytes made of copies of @frame, from offset @off on: how much
+ */
+static size_t raw_write_frames(int fd, const uint8_t *frame, size_t flen,
+			       size_t off, size_t total)
+{
+	size_t done = 0;
+
+	while (off + done < total) {
+		size_t in = (off + done) % flen;
+		ssize_t n = write(fd, frame + in, flen - in);
+
+		if (n <= 0)
+			break;
+		done += (size_t)n;
+	}
+	return done;
 }
 
 /* Read one length-prefixed packet off plain socket @fd, waiting up to 2 s
@@ -710,7 +730,7 @@ static void test_tcp_framing(void)
 {
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
-	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	const ldco_socket_t *l = ldco_tcp_listen(dco, 0);
 	static uint8_t big[2 + 3000];
 	int fd = -1;
 
@@ -781,7 +801,7 @@ static void test_tcp_budget(void)
 	enum { PLEN = 1000, QUEUED = 512 * 1024 };
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
-	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	const ldco_socket_t *l = ldco_tcp_listen(dco, 0);
 	static uint8_t frame[2 + PLEN] = { PLEN >> 8, PLEN & 0xff, 7 << 3 };
 	int fd = -1, frames = 0;
 
@@ -796,16 +816,32 @@ static void test_tcp_budget(void)
 	CHECK(st.naccepted == 1);
 	if (st.naccepted != 1)
 		goto out;
-	/* 1 MiB: the sender's buffer keeps the reader's topped up */
-	for (; frames * (int)sizeof(frame) < 2 * QUEUED; frames++)
-		CHECK(raw_write(fd, frame, sizeof(frame)));
+	/* 1 MiB, or what the two socket buffers hold of it: where they are
+	 * large the sender's keeps the reader's topped up
+	 */
+	frames = 2 * QUEUED / (int)sizeof(frame);
+
+	size_t total = (size_t)frames * sizeof(frame), sent = 0;
+
+	CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+	sent += raw_write_frames(fd, frame, sizeof(frame), sent, total);
+	CHECK(sent >= sizeof(frame));
 
 	struct pollfd pfd = { .fd = ldco_get_fd(dco), .events = POLLIN };
 
 	CHECK(poll(&pfd, 1, 2000) == 1);
 	ldco_process_events(dco);
 	CHECK(st.nrx > 0 && st.nrx * (int)sizeof(frame) < QUEUED);
-	pump(&st, frames, 5000);
+
+	/* the rest goes in as the library makes room */
+	for (long end = now_ms() + 10000;
+	     st.nrx < frames && now_ms() < end;) {
+		sent += raw_write_frames(fd, frame, sizeof(frame), sent,
+					 total);
+		if (poll(&pfd, 1, 10) > 0)
+			ldco_process_events(dco);
+	}
+	CHECK(sent == total);
 	CHECK(st.nrx == frames);
 	CHECK(st.nclosed == 0);
 out:
@@ -821,7 +857,7 @@ static void test_tcp_full_queue(void)
 	enum { PLEN = 60000 };
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
-	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	const ldco_socket_t *l = ldco_tcp_listen(dco, 0);
 	static uint8_t data[PLEN] = { 9 << 3 }, ctrl[PLEN] = { 7 << 3 };
 	int fd = -1, ret = 0;
 
@@ -864,7 +900,7 @@ static void test_tcp_no_fds(void)
 {
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
-	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	const ldco_socket_t *l = ldco_tcp_listen(dco, 0);
 	struct rlimit old, low;
 	int dups[256], ndups = 0, fd = -1;
 
@@ -887,6 +923,8 @@ static void test_tcp_no_fds(void)
 	struct pollfd pfd = { .fd = ldco_get_fd(dco), .events = POLLIN };
 
 	CHECK(poll(&pfd, 1, 2000) == 1);
+	ldco_process_events(dco);
+	/* a kqueue may look readable until a pass finds nothing pending */
 	ldco_process_events(dco);
 	CHECK(poll(&pfd, 1, 0) == 0); /* no longer readable */
 	CHECK(st.naccepted == 0);
@@ -912,7 +950,7 @@ static void test_tcp_closed(void)
 {
 	struct state st;
 	ldco_context_t *dco = new_ctx(&st);
-	ldco_socket_t *l = ldco_tcp_listen(dco, 0);
+	const ldco_socket_t *l = ldco_tcp_listen(dco, 0);
 	int fd1 = -1, fd2 = -1;
 
 	CHECK(l != NULL);
@@ -1048,6 +1086,7 @@ out:
 
 int main(void)
 {
+	test_workers();
 	/* the userspace backend without a tun device: no privileges needed */
 	setenv("LIBDCO_BACKEND", "userspace", 1);
 	ldco_userspace_defer_tun();
@@ -1075,10 +1114,13 @@ int main(void)
 		{ "tcp_peer", test_tcp_peer },
 	};
 
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
 		int before = failures;
 
 		tests[i].fn();
+		/* cppcheck does not see fn() change failures */
+		/* cppcheck-suppress knownConditionTrueFalse */
 		printf("%s %s\n", failures == before ? "PASS" : "FAIL",
 		       tests[i].name);
 	}

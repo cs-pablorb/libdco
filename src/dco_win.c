@@ -774,23 +774,32 @@ void ldco_free(ldco_context_t *dco)
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
-ldco_wait_handle_t ldco_get_wait_handle(ldco_context_t *dco)
+ldco_wait_handle_t ldco_get_wait_handle(const ldco_context_t *dco)
 {
 	return dco ? dco->ev : NULL;
 }
 
-int ldco_get_fd(ldco_context_t *dco)
+int ldco_get_wait_handles(const ldco_context_t *dco,
+			  ldco_wait_handle_t *handles, int max)
+{
+	if (!dco || !handles || max < 1)
+		return -EINVAL;
+	handles[0] = dco->ev;
+	return 1;
+}
+
+int ldco_get_fd(const ldco_context_t *dco)
 {
 	(void)dco;
 	return -1;
 }
 
-const char *ldco_get_ifname(ldco_context_t *dco)
+const char *ldco_get_ifname(const ldco_context_t *dco)
 {
 	return dco ? dco->ifname : NULL;
 }
 
-unsigned int ldco_get_ifindex(ldco_context_t *dco)
+unsigned int ldco_get_ifindex(const ldco_context_t *dco)
 {
 	return dco ? dco->ifindex : 0;
 }
@@ -977,7 +986,8 @@ static int sock_check(const struct ldco_context *dco,
 /* The driver's multisocket mode is UDP only */
 ldco_socket_t *ldco_tcp_listen(ldco_context_t *dco, uint16_t port)
 {
-	(void)dco, (void)port;
+	(void)dco;
+	(void)port;
 	errno = EOPNOTSUPP;
 	return NULL;
 }
@@ -985,7 +995,9 @@ ldco_socket_t *ldco_tcp_listen(ldco_context_t *dco, uint16_t port)
 ldco_socket_t *ldco_tcp_connect(ldco_context_t *dco, const struct sockaddr *dst,
 				socklen_t dstlen)
 {
-	(void)dco, (void)dst, (void)dstlen;
+	(void)dco;
+	(void)dst;
+	(void)dstlen;
 	errno = EOPNOTSUPP;
 	return NULL;
 }
@@ -1135,32 +1147,69 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 	return ret;
 }
 
-int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
-		   const struct in_addr *dst4, const struct in6_addr *dst6,
-		   int prefixlen)
+/* The driver's iroute request for @dst4/@dst6 of @peer_id into @r, -EINVAL
+ * when the arguments are bad
+ */
+static int iroute_of(const ldco_context_t *dco, uint32_t peer_id,
+		     const struct in_addr *dst4, const struct in6_addr *dst6,
+		     int prefixlen, OVPN_MP_IROUTE *r)
 {
-	OVPN_MP_IROUTE r = { 0 };
-
 	if (!dco || (!dst4 == !dst6))
 		return -EINVAL;
 	if (prefixlen < 0 || prefixlen > (dst4 ? 32 : 128))
 		return -EINVAL;
-
+	memset(r, 0, sizeof(*r));
 	if (dst4) {
-		r.Addr.Addr4 = *dst4;
+		r->Addr.Addr4 = *dst4;
 	} else {
-		r.Addr.Addr6 = *dst6;
-		r.IPv6 = 1;
+		r->Addr.Addr6 = *dst6;
+		r->IPv6 = 1;
 	}
-	r.Netbits = prefixlen;
-	r.PeerId = (int)peer_id;
+	r->Netbits = prefixlen;
+	r->PeerId = (int)peer_id;
+	return 0;
+}
+
+int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
+		   const struct in_addr *dst4, const struct in6_addr *dst6,
+		   int prefixlen)
+{
+	OVPN_MP_IROUTE r;
+	int ret = iroute_of(dco, peer_id, dst4, dst6, prefixlen, &r);
+
+	if (ret)
+		return ret;
 	return dev_ioctl(dco, OVPN_IOCTL_MP_ADD_IROUTE, &r, sizeof(r));
+}
+
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		   const struct in_addr *dst4, const struct in6_addr *dst6,
+		   int prefixlen)
+{
+	OVPN_MP_IROUTE r;
+	int ret = iroute_of(dco, peer_id, dst4, dst6, prefixlen, &r);
+
+	if (ret)
+		return ret;
+	return dev_ioctl(dco, OVPN_IOCTL_MP_DEL_IROUTE, &r, sizeof(r));
+}
+
+int ldco_peer_set_router(ldco_context_t *dco, uint32_t peer_id, int router)
+{
+	(void)dco;
+	(void)peer_id;
+	(void)router;
+	return 0; /* userspace backend only */
 }
 
 int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
 		       const void *local, const void *peer)
 {
-	(void)dco, (void)peer_id, (void)family, (void)local, (void)peer;
+	(void)dco;
+	(void)peer_id;
+	(void)family;
+	(void)local;
+	(void)peer;
 	return 0; /* userspace backend only */
 }
 
@@ -1317,9 +1366,11 @@ int ldco_swap_keys(ldco_context_t *dco, uint32_t peer_id)
 	return dev_ioctl(dco, OVPN_IOCTL_MP_SWAP_KEYS, &sk, sizeof(sk));
 }
 
+/* cppcheck-suppress constParameterPointer ; the other backends change @dco */
 int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot)
 {
-	(void)peer_id, (void)slot;
+	(void)peer_id;
+	(void)slot;
 	/* The driver has no call for it; the next swap replaces the key */
 	return dco ? 0 : -EINVAL;
 }
@@ -1341,6 +1392,13 @@ int ldco_userspace_attach_tun_fd(int fd)
 {
 	(void)fd;
 	return -EOPNOTSUPP;
+}
+
+int ldco_userspace_set_workers(int n)
+{
+	if (n < 0 || n > 64)
+		return -EINVAL;
+	return n ? -EOPNOTSUPP : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1369,7 +1427,7 @@ int ldco_is_available(void)
 	return driver_version(&v) == 0;
 }
 
-int ldco_is_userspace(ldco_context_t *dco)
+int ldco_is_userspace(const ldco_context_t *dco)
 {
 	(void)dco;
 	return 0;
@@ -1385,4 +1443,65 @@ const char *ldco_get_version(void)
 	snprintf(buf, sizeof(buf), "%ld.%ld.%ld", (long)v.Major, (long)v.Minor,
 		 (long)v.Patch);
 	return buf;
+}
+
+/* Wire filters are udco's: the driver sends and receives in kernel mode */
+int ldco_socket_set_wire(ldco_context_t *dco, ldco_socket_t *sock,
+			 const struct ldco_wire_ops *ops, void *user)
+{
+	(void)dco;
+	(void)sock;
+	(void)ops;
+	(void)user;
+	return -EOPNOTSUPP;
+}
+
+size_t ldco_socket_wire_overhead(const ldco_socket_t *sock)
+{
+	(void)sock;
+	return 0;
+}
+
+int ldco_wire_send(ldco_context_t *dco, ldco_socket_t *sock, uint32_t peer_id,
+		   const uint8_t *pkt, size_t len, const struct sockaddr *dst,
+		   socklen_t dstlen)
+{
+	(void)dco;
+	(void)sock;
+	(void)peer_id;
+	(void)pkt;
+	(void)len;
+	(void)dst;
+	(void)dstlen;
+	return -EOPNOTSUPP;
+}
+
+int ldco_wire_deliver(ldco_context_t *dco, ldco_socket_t *sock,
+		      const uint8_t *pkt, size_t len,
+		      const struct sockaddr *src, socklen_t srclen)
+{
+	(void)dco;
+	(void)sock;
+	(void)pkt;
+	(void)len;
+	(void)src;
+	(void)srclen;
+	return -EOPNOTSUPP;
+}
+
+static ldco_context_t *socket_context(const ldco_socket_t *s)
+{
+	return s ? s->dco : NULL;
+}
+
+const struct ldco_wire_host *ldco_wire_host(void)
+{
+	static const struct ldco_wire_host host = {
+		.size = sizeof(host),
+		.send = ldco_wire_send,
+		.deliver = ldco_wire_deliver,
+		.socket_context = socket_context,
+	};
+
+	return &host;
 }

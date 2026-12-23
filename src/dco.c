@@ -57,6 +57,8 @@
 struct rtnl_buf {
 	struct nlmsghdr nlh;
 	struct ifinfomsg ifi;
+	/* the attributes' room, written through rtnl_buf_tail() */
+	/* cppcheck-suppress unusedStructMember */
 	uint8_t data[512];
 };
 
@@ -145,7 +147,7 @@ static int rtnl_talk(struct rtnl_buf *buf)
 		return -EIO;
 
 	if (nlh->nlmsg_type == NLMSG_ERROR) {
-		struct nlmsgerr *err = NLMSG_DATA(nlh);
+		const struct nlmsgerr *err = NLMSG_DATA(nlh);
 
 		return err->error;
 	}
@@ -214,15 +216,17 @@ static int nl_cb_finish(struct nl_msg *msg __attribute__((unused)), void *arg)
 	return NL_SKIP;
 }
 
+#define UNKNOWN_ATTR_MSG "Unknown attribute type"
+
 static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 		       struct nlmsgerr *err, void *arg)
 {
 	struct nlmsghdr *nlh = (struct nlmsghdr *)err - 1;
 	int len = nlh->nlmsg_len;
 	int ack_len = sizeof(*nlh) + sizeof(int) + sizeof(*nlh);
-	int *ret = arg;
+	struct ldco_context *dco = arg;
 
-	*ret = err->error;
+	dco->status = err->error;
 
 	/* Skip, not stop: stopping turns the errno into an NLE_* code */
 	if (!(nlh->nlmsg_flags & NLM_F_ACK_TLVS))
@@ -240,10 +244,16 @@ static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 	nla_parse(tb, _DCO_NLMSGERR_ATTR_MAX, attrs, len - ack_len, NULL);
 
 	if (tb[_DCO_NLMSGERR_ATTR_MSG]) {
-		int slen = (int)strnlen(nla_data(tb[_DCO_NLMSGERR_ATTR_MSG]),
-					nla_len(tb[_DCO_NLMSGERR_ATTR_MSG]));
-		fprintf(stderr, "libdco: kernel error: %.*s\n", slen,
-			(char *)nla_data(tb[_DCO_NLMSGERR_ATTR_MSG]));
+		const char *m = nla_data(tb[_DCO_NLMSGERR_ATTR_MSG]);
+		int slen = (int)strnlen(m, nla_len(tb[_DCO_NLMSGERR_ATTR_MSG]));
+
+		fprintf(stderr, "libdco: kernel error: %.*s\n", slen, m);
+		/* the netlink core's words for an attribute past the policy */
+		if (tb[_DCO_NLMSGERR_ATTR_OFFS] &&
+		    slen == (int)strlen(UNKNOWN_ATTR_MSG) &&
+		    !memcmp(m, UNKNOWN_ATTR_MSG, (size_t)slen))
+			dco->unknown_attr =
+				nla_get_u32(tb[_DCO_NLMSGERR_ATTR_OFFS]);
 	}
 	if (tb[_DCO_NLMSGERR_ATTR_MISS_TYPE])
 		fprintf(stderr, "libdco: missing required attribute type %u\n",
@@ -260,7 +270,7 @@ static int nl_cb_error(struct sockaddr_nl *nla __attribute__((unused)),
 /* ------------------------------------------------------------------ */
 
 /* libnl < 3.11.0 does not have nla_get_uint(); implement locally. */
-static uint64_t ldco_nla_get_uint(struct nlattr *attr)
+static uint64_t ldco_nla_get_uint(const struct nlattr *attr)
 {
 	return nla_len(attr) == sizeof(uint32_t) ? (uint64_t)nla_get_u32(attr) :
 						   nla_get_u64(attr);
@@ -324,7 +334,8 @@ static int handle_peer_get(struct ldco_context *dco, struct nlattr *attrs[])
 }
 
 /* Verify the message targets our interface; ignore foreign messages. */
-static bool iface_check(struct ldco_context *dco, struct nlattr *attrs[])
+static bool iface_check(const struct ldco_context *dco,
+			struct nlattr *attrs[])
 {
 	if (!attrs[OVPN_A_IFINDEX])
 		return false;
@@ -445,7 +456,7 @@ static int handle_key_swap_ntf(struct ldco_context *dco, struct nlattr *attrs[])
  */
 static int mcast_family_handler(struct nl_msg *msg, void *arg)
 {
-	struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
+	const struct genlmsghdr *gnlh = nlmsg_data(nlmsg_hdr(msg));
 	struct nlattr *tb[CTRL_ATTR_MAX + 1];
 	struct ldco_context *dco = arg;
 
@@ -455,7 +466,7 @@ static int mcast_family_handler(struct nl_msg *msg, void *arg)
 	if (!tb[CTRL_ATTR_MCAST_GROUPS])
 		return NL_SKIP;
 
-	struct nlattr *grp;
+	const struct nlattr *grp;
 	int rem;
 
 	nla_for_each_nested(grp, tb[CTRL_ATTR_MCAST_GROUPS], rem) {
@@ -485,7 +496,7 @@ static int ovpn_handle_msg(struct nl_msg *msg, void *arg)
 {
 	struct ldco_context *dco = arg;
 	struct nlmsghdr *nlh = nlmsg_hdr(msg);
-	struct genlmsghdr *gnlh = genlmsg_hdr(nlh);
+	const struct genlmsghdr *gnlh = genlmsg_hdr(nlh);
 
 	/* nlctrl reply: mcast group resolution during init */
 	if (nlh->nlmsg_type == (uint16_t)dco->ctrlid)
@@ -522,6 +533,43 @@ static int ovpn_handle_msg(struct nl_msg *msg, void *arg)
 /* Internal send / receive helpers                                       */
 /* ------------------------------------------------------------------ */
 
+/* A negative libnl error code (-NLE_*) as a negative errno */
+static int nl_errno(int nlerr)
+{
+	switch (-nlerr) {
+	case NLE_INTR:
+		return -EINTR;
+	case NLE_AGAIN:
+		return -EAGAIN;
+	case NLE_NOMEM:
+		return -ENOMEM;
+	case NLE_EXIST:
+		return -EEXIST;
+	case NLE_INVAL:
+		return -EINVAL;
+	case NLE_RANGE:
+		return -ERANGE;
+	case NLE_MSGSIZE:
+		return -EMSGSIZE;
+	case NLE_OPNOTSUPP:
+		return -EOPNOTSUPP;
+	case NLE_AF_NOSUPPORT:
+		return -EAFNOSUPPORT;
+	case NLE_OBJ_NOTFOUND:
+		return -ENOENT;
+	case NLE_BUSY:
+		return -EBUSY;
+	case NLE_NOACCESS:
+		return -EACCES;
+	case NLE_PERM:
+		return -EPERM;
+	case NLE_NODEV:
+		return -ENODEV;
+	default:
+		return -EIO;
+	}
+}
+
 int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix)
 {
 	dco->locked = true;
@@ -549,7 +597,7 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix)
 	return ret;
 }
 
-struct nl_msg *ldco_nlmsg_create(struct ldco_context *dco, uint8_t cmd)
+struct nl_msg *ldco_nlmsg_create(const struct ldco_context *dco, uint8_t cmd)
 {
 	struct nl_msg *msg = nlmsg_alloc();
 
@@ -586,6 +634,7 @@ int ldco_nl_msg_send(struct ldco_context *dco, struct nl_msg *msg,
 	int ret;
 
 	dco->status = 1;
+	dco->unknown_attr = 0;
 	ret = nl_send_auto(dco->nl_sock, msg);
 	nlmsg_free(msg);
 	if (ret < 0) {
@@ -624,7 +673,7 @@ int ldco_nl_msg_send(struct ldco_context *dco, struct nl_msg *msg,
 			/* fatal receive error: stop, don't spin forever */
 			dco->status = 0;
 			ldco_drain_pending(dco);
-			return ret;
+			return nl_errno(ret);
 		}
 	}
 
@@ -690,42 +739,65 @@ static bool ldco_backend_userspace(void)
 	return env && strcmp(env, "userspace") == 0;
 }
 
+static bool ifname_ok(const char *ifname)
+{
+	return ifname && *ifname && strlen(ifname) < IFNAMSIZ;
+}
+
+static ldco_context_t *udco_new(const char *ifname, ldco_mode_t mode,
+				const struct ldco_callbacks *cbs,
+				void *user_data)
+{
+	struct ldco_context *dco = calloc(1, sizeof(*dco));
+	int ret;
+
+	if (!dco)
+		return NULL;
+	dco->ev_fd = dco->notify_fd = dco->spare_fd = -1;
+	strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
+	dco->mode = mode;
+	dco->user_data = user_data;
+	if (cbs)
+		dco->cbs = *cbs;
+	ret = udco_init(dco);
+	if (ret < 0) {
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	ret = ldco_events_init(dco, udco_get_fd(dco));
+	if (ret < 0) {
+		udco_free(dco);
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	return dco;
+}
+
+ldco_context_t *ldco_new_userspace(const char *ifname, ldco_mode_t mode,
+				   const struct ldco_callbacks *cbs,
+				   void *user_data)
+{
+	if (!ifname_ok(ifname)) {
+		errno = EINVAL;
+		return NULL;
+	}
+	return udco_new(ifname, mode, cbs, user_data);
+}
+
 ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		       const struct ldco_callbacks *cbs, void *user_data)
 {
 	int ret;
 
-	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
+	if (!ifname_ok(ifname)) {
 		errno = EINVAL;
 		return NULL;
 	}
 
-	if (ldco_backend_userspace()) {
-		struct ldco_context *dco = calloc(1, sizeof(*dco));
-
-		if (!dco)
-			return NULL;
-		dco->ev_fd = dco->notify_fd = dco->spare_fd = -1;
-		strncpy(dco->ifname, ifname, IFNAMSIZ - 1);
-		dco->mode = mode;
-		dco->user_data = user_data;
-		if (cbs)
-			dco->cbs = *cbs;
-		ret = udco_init(dco);
-		if (ret < 0) {
-			free(dco);
-			errno = -ret;
-			return NULL;
-		}
-		ret = ldco_events_init(dco, udco_get_fd(dco));
-		if (ret < 0) {
-			udco_free(dco);
-			free(dco);
-			errno = -ret;
-			return NULL;
-		}
-		return dco;
-	}
+	if (ldco_backend_userspace())
+		return udco_new(ifname, mode, cbs, user_data);
 
 	ret = ovpn_iface_new(ifname, mode);
 	if (ret < 0) {
@@ -737,6 +809,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 
 	if (!dco) {
 		ovpn_iface_del(if_nametoindex(ifname));
+		errno = ENOMEM;
 		return NULL;
 	}
 
@@ -749,10 +822,12 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		dco->cbs = *cbs;
 
 	if (!dco->ifindex) {
+		ret = -errno;
 		fprintf(stderr, "libdco: cannot get ifindex for %s\n", ifname);
 		goto err_iface;
 	}
 
+	ret = -ENOMEM;
 	dco->nl_sock = nl_socket_alloc();
 	if (!dco->nl_sock)
 		goto err_iface;
@@ -761,6 +836,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	if (ret) {
 		fprintf(stderr, "libdco: cannot connect to genl: %s\n",
 			nl_geterror(ret));
+		ret = nl_errno(ret);
 		goto err_iface;
 	}
 
@@ -780,16 +856,18 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	if (dco->ovpn_dco_id < 0) {
 		fprintf(stderr, "libdco: cannot resolve ovpn genl family: %s\n",
 			nl_geterror(dco->ovpn_dco_id));
+		ret = nl_errno(dco->ovpn_dco_id);
 		goto err_iface;
 	}
 
+	ret = -ENOMEM;
 	dco->nl_cb = nl_cb_alloc(NL_CB_DEFAULT);
 	if (!dco->nl_cb)
 		goto err_iface;
 
 	nl_socket_set_cb(dco->nl_sock, dco->nl_cb);
 
-	nl_cb_err(dco->nl_cb, NL_CB_CUSTOM, nl_cb_error, &dco->status);
+	nl_cb_err(dco->nl_cb, NL_CB_CUSTOM, nl_cb_error, dco);
 	nl_cb_set(dco->nl_cb, NL_CB_FINISH, NL_CB_CUSTOM, nl_cb_finish,
 		  &dco->status);
 	nl_cb_set(dco->nl_cb, NL_CB_ACK, NL_CB_CUSTOM, nl_cb_finish,
@@ -807,6 +885,7 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	if (ret) {
 		fprintf(stderr, "libdco: cannot join peers mcast group: %s\n",
 			nl_geterror(ret));
+		ret = nl_errno(ret);
 		goto err_iface;
 	}
 
@@ -832,8 +911,10 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	return dco;
 
 err_iface:
+	/* the cleanup's syscalls may change errno: set it last */
 	ovpn_iface_del(dco->ifindex);
 	ldco_context_free(dco);
+	errno = ret ? -ret : EIO;
 	return NULL;
 }
 
@@ -841,6 +922,8 @@ void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
+	if (dco->udco)
+		udco_stop(dco); /* nothing sends once the sockets close */
 	ldco_events_free(dco); /* owned sockets, before the backend goes */
 	if (dco->udco) {
 		udco_free(dco);
@@ -855,7 +938,7 @@ void ldco_free(ldco_context_t *dco)
 /* Event loop integration                                               */
 /* ------------------------------------------------------------------ */
 
-int ldco_get_fd(ldco_context_t *dco)
+int ldco_get_fd(const ldco_context_t *dco)
 {
 	return dco ? dco->ev_fd : -1;
 }
@@ -909,6 +992,10 @@ static void dispatch_one(struct ldco_context *dco,
  */
 static void ldco_drain_pending(struct ldco_context *dco)
 {
+	/* a callback's own request must not overwrite what the request
+	 * draining us reads once we return */
+	uint32_t unknown_attr = dco->unknown_attr;
+
 	if (dco->draining)
 		return;
 	dco->draining = true;
@@ -920,6 +1007,7 @@ static void ldco_drain_pending(struct ldco_context *dco)
 		dispatch_one(dco, &ev);
 	}
 	dco->draining = false;
+	dco->unknown_attr = unknown_attr;
 }
 
 /* The backend's own events: netlink notifications, or udco's tun + timer */
@@ -931,7 +1019,8 @@ static int backend_process(struct ldco_context *dco)
 	int ret = ldco_nl_recvmsgs(dco, "ldco_process_events");
 
 	ldco_drain_pending(dco);
-	return ret;
+	/* nl_errno() is for error codes only: it has no case for 0 */
+	return ret < 0 ? nl_errno(ret) : ret;
 }
 
 int ldco_process_events(ldco_context_t *dco)
@@ -942,6 +1031,51 @@ int ldco_process_events(ldco_context_t *dco)
 /* ------------------------------------------------------------------ */
 /* Peer management                                                      */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Send @cmd with one @nest of u32 attributes: @id_type = @peer_id, and
+ * @extra_type = @extra unless @extra_type is 0.  @prefix names the caller
+ * in error messages.
+ */
+static int send_peer_cmd(struct ldco_context *dco, const char *prefix,
+			 uint8_t cmd, int nest, int id_type, uint32_t peer_id,
+			 int extra_type, uint32_t extra)
+{
+	struct nl_msg *msg = ldco_nlmsg_create(dco, cmd);
+
+	if (!msg)
+		return -ENOMEM;
+
+	struct nlattr *n = nla_nest_start(msg, nest);
+
+	if (!n || nla_put_u32(msg, id_type, peer_id) < 0 ||
+	    (extra_type && nla_put_u32(msg, extra_type, extra) < 0)) {
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+	nla_nest_end(msg, n);
+	return ldco_nl_msg_send(dco, msg, prefix);
+}
+
+/* Send @cmd for @peer_id in an OVPN_A_PEER nest. */
+static int send_peer_id_cmd(struct ldco_context *dco, const char *prefix,
+			    uint8_t cmd, uint32_t peer_id)
+{
+	return send_peer_cmd(dco, prefix, cmd, OVPN_A_PEER, OVPN_A_PEER_ID,
+			     peer_id, 0, 0);
+}
+
+/*
+ * Send @cmd for @peer_id in an OVPN_A_KEYCONF nest, with @slot_type = @slot
+ * unless @slot_type is 0.
+ */
+static int send_keyconf_cmd(struct ldco_context *dco, const char *prefix,
+			    uint8_t cmd, uint32_t peer_id, int slot_type,
+			    uint32_t slot)
+{
+	return send_peer_cmd(dco, prefix, cmd, OVPN_A_KEYCONF,
+			     OVPN_A_KEYCONF_PEER_ID, peer_id, slot_type, slot);
+}
 
 int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 			  uint32_t tx_id, uint32_t rx_id, struct ldco_socket *s,
@@ -955,6 +1089,8 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 				     vpn_ipv4, vpn_ipv6);
 
 	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_NEW);
+	uint32_t rx_at = 0; /* where OVPN_A_PEER_RX_ID goes, if sent */
+	int ret;
 
 	if (!msg)
 		return -ENOMEM;
@@ -973,8 +1109,11 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 	 */
 	if (tx_id != peer_id && nla_put_u32(msg, OVPN_A_PEER_TX_ID, tx_id) < 0)
 		goto err;
-	if (rx_id != peer_id && nla_put_u32(msg, OVPN_A_PEER_RX_ID, rx_id) < 0)
-		goto err;
+	if (rx_id != peer_id) {
+		rx_at = NLMSG_ALIGN(nlmsg_hdr(msg)->nlmsg_len);
+		if (nla_put_u32(msg, OVPN_A_PEER_RX_ID, rx_id) < 0)
+			goto err;
+	}
 	if (nla_put_u32(msg, OVPN_A_PEER_SOCKET, (uint32_t)s->fd) < 0)
 		goto err;
 
@@ -1029,7 +1168,11 @@ int ldco_backend_new_peer(struct ldco_context *dco, uint32_t peer_id,
 		goto err;
 
 	nla_nest_end(msg, peer_nest);
-	return ldco_nl_msg_send(dco, msg, __func__);
+	ret = ldco_nl_msg_send(dco, msg, __func__);
+	/* a kernel that knows no rx_id refuses the attribute as unknown */
+	if (ret == -EINVAL && rx_at && dco->unknown_attr == rx_at)
+		return -EOPNOTSUPP;
+	return ret;
 
 err:
 	nlmsg_free(msg);
@@ -1078,29 +1221,22 @@ int ldco_del_peer(ldco_context_t *dco, uint32_t peer_id)
 	ldco_sock_peer_gone(dco, peer_id);
 	if (dco->udco)
 		return udco_del_peer(dco, peer_id);
-
-	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_PEER_DEL);
-
-	if (!msg)
-		return -ENOMEM;
-
-	struct nlattr *peer_nest = nla_nest_start(msg, OVPN_A_PEER);
-
-	if (!peer_nest)
-		goto err;
-	if (nla_put_u32(msg, OVPN_A_PEER_ID, peer_id) < 0)
-		goto err;
-	nla_nest_end(msg, peer_nest);
-
-	return ldco_nl_msg_send(dco, msg, __func__);
-
-err:
-	nlmsg_free(msg);
-	return -EMSGSIZE;
+	return send_peer_id_cmd(dco, __func__, OVPN_CMD_PEER_DEL, peer_id);
 }
 
-static int get_peer_stats_impl(ldco_context_t *dco, uint32_t peer_id, bool dump)
+int ldco_get_peer_stats(ldco_context_t *dco, uint32_t peer_id)
 {
+	if (dco->udco)
+		return udco_get_peer_stats(dco, peer_id);
+	if (dco->locked)
+		return 0;
+	return send_peer_id_cmd(dco, __func__, OVPN_CMD_PEER_GET, peer_id);
+}
+
+int ldco_get_all_peer_stats(ldco_context_t *dco)
+{
+	if (dco->udco)
+		return udco_get_all_peer_stats(dco);
 	if (dco->locked)
 		return 0;
 
@@ -1108,42 +1244,12 @@ static int get_peer_stats_impl(ldco_context_t *dco, uint32_t peer_id, bool dump)
 
 	if (!msg)
 		return -ENOMEM;
-
-	if (dump) {
-		/* The PEER_GET dump policy only permits OVPN_A_IFINDEX (already
-		 * added by ldco_nlmsg_create); an OVPN_A_PEER nest here would be
-		 * rejected with EINVAL by strict dump validation.
-		 */
-		nlmsg_hdr(msg)->nlmsg_flags |= NLM_F_DUMP;
-	} else {
-		struct nlattr *peer_nest = nla_nest_start(msg, OVPN_A_PEER);
-
-		if (!peer_nest)
-			goto err;
-		if (nla_put_u32(msg, OVPN_A_PEER_ID, peer_id) < 0)
-			goto err;
-		nla_nest_end(msg, peer_nest);
-	}
-
+	/* The PEER_GET dump policy only permits OVPN_A_IFINDEX (already
+	 * added by ldco_nlmsg_create); an OVPN_A_PEER nest here would be
+	 * rejected with EINVAL by strict dump validation.
+	 */
+	nlmsg_hdr(msg)->nlmsg_flags |= NLM_F_DUMP;
 	return ldco_nl_msg_send(dco, msg, __func__);
-
-err:
-	nlmsg_free(msg);
-	return -EMSGSIZE;
-}
-
-int ldco_get_peer_stats(ldco_context_t *dco, uint32_t peer_id)
-{
-	if (dco->udco)
-		return udco_get_peer_stats(dco, peer_id);
-	return get_peer_stats_impl(dco, peer_id, false);
-}
-
-int ldco_get_all_peer_stats(ldco_context_t *dco)
-{
-	if (dco->udco)
-		return udco_get_all_peer_stats(dco);
-	return get_peer_stats_impl(dco, 0, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1232,51 +1338,16 @@ int ldco_swap_keys(ldco_context_t *dco, uint32_t peer_id)
 {
 	if (dco->udco)
 		return udco_swap_keys(dco, peer_id);
-
-	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_KEY_SWAP);
-
-	if (!msg)
-		return -ENOMEM;
-
-	struct nlattr *kconf = nla_nest_start(msg, OVPN_A_KEYCONF);
-
-	if (!kconf)
-		goto err;
-	if (nla_put_u32(msg, OVPN_A_KEYCONF_PEER_ID, peer_id) < 0)
-		goto err;
-	nla_nest_end(msg, kconf);
-
-	return ldco_nl_msg_send(dco, msg, __func__);
-
-err:
-	nlmsg_free(msg);
-	return -EMSGSIZE;
+	return send_keyconf_cmd(dco, __func__, OVPN_CMD_KEY_SWAP, peer_id, 0,
+				0);
 }
 
 int ldco_del_key(ldco_context_t *dco, uint32_t peer_id, ldco_key_slot_t slot)
 {
 	if (dco->udco)
 		return udco_del_key(dco, peer_id, slot);
-
-	struct nl_msg *msg = ldco_nlmsg_create(dco, OVPN_CMD_KEY_DEL);
-
-	if (!msg)
-		return -ENOMEM;
-
-	struct nlattr *kconf = nla_nest_start(msg, OVPN_A_KEYCONF);
-
-	if (!kconf)
-		goto err;
-	if (nla_put_u32(msg, OVPN_A_KEYCONF_PEER_ID, peer_id) < 0 ||
-	    nla_put_u32(msg, OVPN_A_KEYCONF_SLOT, slot) < 0)
-		goto err;
-	nla_nest_end(msg, kconf);
-
-	return ldco_nl_msg_send(dco, msg, __func__);
-
-err:
-	nlmsg_free(msg);
-	return -EMSGSIZE;
+	return send_keyconf_cmd(dco, __func__, OVPN_CMD_KEY_DEL, peer_id,
+				OVPN_A_KEYCONF_SLOT, slot);
 }
 
 int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
@@ -1292,6 +1363,28 @@ int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		return udco_route_add(dco, peer_id, AF_INET6,
 				      (const uint8_t *)dst6, prefixlen);
 	return -EINVAL;
+}
+
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen)
+{
+	if (!dco->udco)
+		return 0; /* kernel backend: routing is in the system FIB */
+	if (dst4)
+		return udco_route_del(dco, peer_id, AF_INET,
+				      (const uint8_t *)dst4, prefixlen);
+	if (dst6)
+		return udco_route_del(dco, peer_id, AF_INET6,
+				      (const uint8_t *)dst6, prefixlen);
+	return -EINVAL;
+}
+
+int ldco_peer_set_router(ldco_context_t *dco, uint32_t peer_id, int router)
+{
+	if (!dco->udco)
+		return 0; /* kernel backend: sources checked against the FIB */
+	return udco_peer_set_router(dco, peer_id, router != 0);
 }
 
 int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
@@ -1326,7 +1419,7 @@ int ldco_is_available(void)
 	return ret;
 }
 
-int ldco_is_userspace(ldco_context_t *dco)
+int ldco_is_userspace(const ldco_context_t *dco)
 {
 	return dco && dco->udco ? 1 : 0;
 }

@@ -14,20 +14,26 @@ EXPORTS
 	ldco_get_peer_stats
 	ldco_get_version
 	ldco_get_wait_handle
+	ldco_get_wait_handles
 	ldco_is_available
 	ldco_is_userspace
 	ldco_new
 	ldco_new_handle
 	ldco_new_key
 	ldco_new_peer
+	ldco_new_userspace
+	ldco_peer_set_router
 	ldco_peer_set_snat
 	ldco_process_events
 	ldco_route_add
+	ldco_route_del
 	ldco_set_peer
 	ldco_socket_close
 	ldco_socket_family
 	ldco_socket_local
 	ldco_socket_send
+	ldco_socket_set_wire
+	ldco_socket_wire_overhead
 	ldco_swap_keys
 	ldco_tcp_connect
 	ldco_tcp_listen
@@ -35,3 +41,7 @@ EXPORTS
 	ldco_userspace_attach_tun_fd
 	ldco_userspace_defer_tun
 	ldco_userspace_set_tun_fd
+	ldco_userspace_set_workers
+	ldco_wire_deliver
+	ldco_wire_host
+	ldco_wire_send

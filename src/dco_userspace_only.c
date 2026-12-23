@@ -15,22 +15,19 @@
 #error "dco_userspace_only.c is only part of LIBDCO_USERSPACE_ONLY builds"
 #endif
 
+#define _GNU_SOURCE /* accept4() */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "ldco_private.h"
 
-ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
-		       const struct ldco_callbacks *cbs, void *user_data)
+static ldco_context_t *ctx_new(const char *ifname, ldco_mode_t mode,
+			       const struct ldco_callbacks *cbs,
+			       void *user_data)
 {
 	struct ldco_context *dco;
 	int ret;
-
-	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
-		errno = EINVAL;
-		return NULL;
-	}
 
 	dco = calloc(1, sizeof(*dco));
 	if (!dco)
@@ -41,6 +38,22 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 	dco->user_data = user_data;
 	if (cbs)
 		dco->cbs = *cbs;
+#ifdef _WIN32
+	/* udco signals the event ldco_events_init() creates */
+	ret = ldco_events_init(dco, -1);
+	if (ret < 0) {
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	ret = udco_init(dco);
+	if (ret < 0) {
+		ldco_events_free(dco);
+		free(dco);
+		errno = -ret;
+		return NULL;
+	}
+#else
 	ret = udco_init(dco);
 	if (ret < 0) {
 		free(dco);
@@ -54,19 +67,70 @@ ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
 		errno = -ret;
 		return NULL;
 	}
+#endif
 	return dco;
 }
+
+ldco_context_t *ldco_new(const char *ifname, ldco_mode_t mode,
+			 const struct ldco_callbacks *cbs, void *user_data)
+{
+	if (!ifname || !*ifname || strlen(ifname) >= IFNAMSIZ) {
+		errno = EINVAL;
+		return NULL;
+	}
+	return ctx_new(ifname, mode, cbs, user_data);
+}
+
+ldco_context_t *ldco_new_userspace(const char *ifname, ldco_mode_t mode,
+				   const struct ldco_callbacks *cbs,
+				   void *user_data)
+{
+	return ldco_new(ifname, mode, cbs, user_data);
+}
+
+#ifdef _WIN32
+ldco_context_t *ldco_new_handle(void *dev, ldco_mode_t mode,
+				const struct ldco_callbacks *cbs,
+				void *user_data)
+{
+	ldco_context_t *dco;
+	int ret;
+
+	if (!dev || dev == INVALID_HANDLE_VALUE) {
+		errno = EINVAL;
+		return NULL;
+	}
+	dco = ctx_new("", mode, cbs, user_data);
+	if (!dco) {
+		CloseHandle(dev);
+		return NULL;
+	}
+	ret = udco_attach_dev(dco, dev);
+	if (ret < 0) {
+		ldco_free(dco);
+		errno = -ret;
+		return NULL;
+	}
+	return dco;
+}
+#endif
 
 void ldco_free(ldco_context_t *dco)
 {
 	if (!dco)
 		return;
+#ifdef _WIN32
+	udco_free(dco); /* its timer sets dco->ev: stop it first */
+	ldco_events_free(dco);
+#else
+	udco_stop(dco); /* nothing sends once the sockets close */
 	ldco_events_free(dco); /* owned sockets, before the backend goes */
 	udco_free(dco);
+#endif
 	free(dco);
 }
 
-int ldco_get_fd(ldco_context_t *dco)
+int ldco_get_fd(const ldco_context_t *dco)
 {
 	return dco ? dco->ev_fd : -1;
 }
@@ -87,6 +151,24 @@ int ldco_route_add(ldco_context_t *dco, uint32_t peer_id,
 		return udco_route_add(dco, peer_id, AF_INET6,
 				      (const uint8_t *)dst6, prefixlen);
 	return -EINVAL;
+}
+
+int ldco_route_del(ldco_context_t *dco, uint32_t peer_id,
+		  const struct in_addr *dst4, const struct in6_addr *dst6,
+		  int prefixlen)
+{
+	if (dst4)
+		return udco_route_del(dco, peer_id, AF_INET,
+				      (const uint8_t *)dst4, prefixlen);
+	if (dst6)
+		return udco_route_del(dco, peer_id, AF_INET6,
+				      (const uint8_t *)dst6, prefixlen);
+	return -EINVAL;
+}
+
+int ldco_peer_set_router(ldco_context_t *dco, uint32_t peer_id, int router)
+{
+	return udco_peer_set_router(dco, peer_id, router != 0);
 }
 
 int ldco_peer_set_snat(ldco_context_t *dco, uint32_t peer_id, int family,
@@ -157,7 +239,7 @@ int ldco_is_available(void)
 	return 1; /* no kernel module needed */
 }
 
-int ldco_is_userspace(ldco_context_t *dco)
+int ldco_is_userspace(const ldco_context_t *dco)
 {
 	(void)dco;
 	return 1; /* userspace-only build */
