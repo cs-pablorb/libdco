@@ -250,8 +250,15 @@ bool udco_os_tun_up(const struct udco_os *o)
 	return o->tun_fd >= 0 || o->pktio_fd >= 0;
 }
 
-int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len)
+void udco_os_tun_sync(struct udco_os *o)
 {
+	(void)o; /* none is held */
+}
+
+int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len,
+		      struct ldco_peer_stats *stats)
+{
+	(void)stats;
 	if (o->pktio_fd >= 0) {
 		pktio_rx(pkt, len);
 		return 0;
