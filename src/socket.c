@@ -14,7 +14,7 @@
  * (socket_linux.c), through one event on Windows (socket_win.c).
  * ldco_process_events() runs one pass over what they report: backend
  * events go to the backend; a readable UDP socket is drained
- * through udco_rx_socket(), which decrypts data packets itself (userspace
+ * through udco_rx_socket(), which has data packets decrypted (userspace
  * backend) and hands control packets to the consumer's control_rx
  * callback; a listener accepts; a TCP connection finishes its connect,
  * flushes its send queue and reads its stream.
@@ -369,6 +369,8 @@ void ldco_sock_dispatch(struct ldco_socket *s, const uint8_t *pkt, size_t len,
 			udco_rx(dco, s->fd, pkt, len, src, srclen);
 	} else if (!s->closing && dco->cbs.control_rx) {
 		/* closing: by an earlier callback in this batch */
+		if (dco->udco)
+			udco_rx_flush(dco); /* what came before it */
 		dco->cbs.control_rx(s, pkt, len, src, srclen, dco->user_data);
 	}
 	dco->wire_depth--;
@@ -612,6 +614,8 @@ int ldco_events_run(struct ldco_context *dco,
 	}
 	wire_drain(dco); /* deliveries made outside rx */
 	tcp_flush_deferred(dco);
+	if (dco->udco)
+		udco_rx_flush(dco); /* before a callback deletes their peers */
 	tcp_report_dead(dco);
 	if (dco->udco)
 		udco_flush(dco);

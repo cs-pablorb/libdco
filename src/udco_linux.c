@@ -250,6 +250,11 @@ bool udco_os_tun_up(const struct udco_os *o)
 	return o->tun_fd >= 0 || o->pktio_fd >= 0;
 }
 
+bool udco_os_tun_sync(const struct udco_os *o)
+{
+	return o->pktio_fd >= 0;
+}
+
 int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len)
 {
 	if (o->pktio_fd >= 0) {
@@ -305,6 +310,7 @@ int udco_process_events(struct ldco_context *dco)
 				while (burst++ < UDCO_TX_BURST &&
 				       (len = tun_read(o, pkt, sizeof(pkt))) > 0)
 					udco_tun_tx(dco, pkt, len);
+				udco_tun_tx_end(dco);
 			} else if (evs[e].data.fd == o->timer_fd) {
 				uint64_t ticks;
 
@@ -331,8 +337,8 @@ int udco_process_events(struct ldco_context *dco)
  * Reading the socket one datagram per event-loop wakeup is a real
  * throughput limiter; batching with recvmmsg here keeps that hot loop
  * identical and optimal across every consumer.  Data packets are decrypted
- * and delivered to the tun in-library; the rare control packets are handed
- * back to the caller.
+ * and delivered to the tun in-library (udco_rx()); the rare control packets
+ * are handed back to the caller.
  */
 #define UDCO_RX_BATCH 16
 

@@ -171,6 +171,7 @@ void pktio_drain(struct ldco_context *dco)
 		udco_tun_tx(dco, buf + off + 2, plen);
 		off += 2 + plen;
 	}
+	udco_tun_tx_end(dco);
 	if (refused && e_io.tx_ready)
 		e_io.tx_ready(e_io_data);
 }

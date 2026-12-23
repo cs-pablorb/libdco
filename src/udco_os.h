@@ -45,11 +45,18 @@ int udco_os_tun_write(struct udco_os *os, const uint8_t *pkt, size_t len);
 void udco_os_flush(const struct udco_os *os);
 /* Fire the timer once, @ms (at least 1) from now, instead of when it was */
 void udco_os_arm(struct udco_os *os, int64_t ms);
+/* Whether tun writes are the packet interface's callback, which belongs to
+ * the caller's thread
+ */
+bool udco_os_tun_sync(const struct udco_os *os);
 
 /* udco.c, for the platform half */
 struct udco_os *udco_os_of(const struct ldco_context *dco);
-/* One packet off the tun: route, encrypt, send */
-void udco_tun_tx(struct ldco_context *dco, uint8_t *pkt, size_t len);
+/* One packet off the tun: route, encrypt, send, the last two at the latest
+ * at the udco_tun_tx_end() that ends a burst
+ */
+void udco_tun_tx(struct ldco_context *dco, const uint8_t *pkt, size_t len);
+void udco_tun_tx_end(struct ldco_context *dco);
 /* Once a second: keepalives and peer expiry */
 void udco_timer_tick(struct ldco_context *dco);
 /* The timer fired (@fired), or maybe: run what is due and re-arm it */

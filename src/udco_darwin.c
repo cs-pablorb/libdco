@@ -126,6 +126,12 @@ int udco_os_tun_write(struct udco_os *o, const uint8_t *pkt, size_t len)
 	return 0;
 }
 
+bool udco_os_tun_sync(const struct udco_os *o)
+{
+	(void)o;
+	return true;
+}
+
 void udco_os_flush(const struct udco_os *o)
 {
 	if (o->pktio)

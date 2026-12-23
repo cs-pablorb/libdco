@@ -314,6 +314,8 @@ int ldco_nl_recvmsgs(struct ldco_context *dco, const char *prefix);
 
 int udco_init(struct ldco_context *dco);
 void udco_free(struct ldco_context *dco);
+/* Decrypt and deliver what udco_rx() staged */
+void udco_rx_flush(struct ldco_context *dco);
 int udco_get_fd(const struct ldco_context *dco);
 #ifdef _WIN32
 /* Run the tun over @dev, an ovpn-dco-win device; takes @dev */
@@ -342,6 +344,7 @@ int udco_new_key(struct ldco_context *dco, uint32_t peer_id, int key_id,
 int udco_swap_keys(struct ldco_context *dco, uint32_t peer_id);
 int udco_del_key(struct ldco_context *dco, uint32_t peer_id,
 		 ldco_key_slot_t slot);
+/* Stage a data packet; udco_flush() at the latest handles it */
 int udco_rx(struct ldco_context *dco, int socket_fd, const uint8_t *pkt,
 	    size_t len, const struct sockaddr *src, socklen_t srclen);
 /* Drain UDP socket @s: data to the engine, control to control_rx */
