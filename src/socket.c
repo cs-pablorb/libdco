@@ -648,7 +648,8 @@ int ldco_events_run(struct ldco_context *dco,
  * where IPv6 is unavailable.  Returns the fd and sets *family, or -errno.
  * UDP stays blocking, so a full send buffer holds udco's sendto() back
  * (not on Windows, where WSAEventSelect makes every socket non-blocking,
- * and udco's crypto workers wait for room in it themselves).
+ * nor for the data packets of udco's crypto workers, whose sender thread
+ * waits for room).
  */
 static int sock_bind(int type, uint16_t port, int *family)
 {

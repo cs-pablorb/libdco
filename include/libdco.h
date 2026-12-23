@@ -272,8 +272,9 @@ int ldco_userspace_attach_tun_fd(int fd);
  * Workers help where one CPU is the limit: with many busy peers, or on a CPU
  * without AES instructions.  A single busy peer on a CPU that has them gains
  * less, and nothing past 2 workers.  A packet costs more CPU time with
- * workers than without, and can wait longer under load.  One thread more
- * comes with them, a reader for the tun, so leave it a CPU.
+ * workers than without, and can wait longer under load.  Two threads more
+ * come with them, a reader for the tun and a sender for sockets that are
+ * full, so leave them CPUs.
  *
  * The rest of the API stays as it is: calls come from one thread, and every
  * callback runs on it, from inside ldco_process_events().  A peer's packets
@@ -290,6 +291,12 @@ int ldco_userspace_attach_tun_fd(int fd);
  * after, and then drop the rest; ldco_free() has a second of its own, and an
  * expired peer's packets are dropped at once.  They never run a wire filter:
  * what is queued for its tx then is dropped.
+ *
+ * A peer whose socket stays full does not hold up those on other sockets for
+ * longer than some 20 ms.  After that it keeps its last 128 packets, and drops
+ * others.  ldco_process_events() does not wait for a full socket, with two
+ * exceptions, as without workers: a peer with a wire filter, and
+ * ldco_socket_send() or a filter's own packets.
  *
  * fork(): a child has no workers.  There the calls that would need them fail
  * with -ECHILD (those that open a socket return NULL with errno ECHILD):

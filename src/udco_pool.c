@@ -14,9 +14,9 @@
  * interface.  A UDP peer's first batches go that way as well: that is when it
  * gets too late for a filter, and the workers may send from then on.
  *
- * A worker waits for a socket whose send buffer is full.  The table lock is
- * taken before a peer's locks, a queue's before the hand-back list's, and no
- * callback runs under any.
+ * No worker waits: for a socket whose send buffer is full the sender thread
+ * does.  The table lock is taken before a peer's locks, a queue's before the
+ * hand-back list's, and no callback runs under any.
  *
  * Copyright (C) 2026 Clavenza Srl
  * Author: Pablo Renero <pablo.renero@cipherscale.com>
@@ -38,6 +38,11 @@
 /* A peer's queue: batches to send, and packets received */
 #define POOL_TX_BATCHES 64
 #define POOL_RX_PKTS (64 * UDCO_BATCH)
+/* A socket full for this long is stuck, and its peer drops what comes past
+ * these packets, so that it does not take the room of the others
+ */
+#define POOL_STUCK_MS 20
+#define POOL_STUCK_PKTS 128
 /* How long a deleted peer's or key's packets may wait for room in the socket:
  * for all of them together, and regained as time passes
  */
@@ -60,8 +65,15 @@ struct pool_peer {
 	/* under tx.lock, as the peer's keys are */
 	int back; /* TX batches the caller's thread has */
 	bool direct; /* the workers send, without the caller's thread */
+	int64_t full_since; /* the socket takes nothing; 0: it does */
+	bool stuck; /* for POOL_STUCK_MS */
 
 	int64_t tx_by; /* drop what a full socket holds up then; 0: never */
+
+	/* whoever drains tx */
+	int off; /* datagrams of its head already sent */
+	bool moved; /* the last tx_send() sent something */
+	struct pool_peer *stall_next;
 
 	/* the caller's thread's */
 	bool delivering; /* in a callback for one of its packets */
@@ -94,8 +106,13 @@ struct udco_pool {
 	pthread_mutex_t back_lock;
 	struct udco_batch *back_head, *back_tail;
 
-	pthread_t reader;
-	bool has_reader;
+	pthread_mutex_t stall_lock;
+	pthread_cond_t stall_cond;
+	struct pool_peer *stalled;
+	bool stall_stop;
+
+	pthread_t reader, sender;
+	bool has_reader, has_sender;
 	int nworkers; /* started */
 	int want;
 	struct pool_worker workers[POOL_MAX_WORKERS];
@@ -178,7 +195,7 @@ void pool_remote_unlock(struct udco_peer *p)
 }
 
 /* ------------------------------------------------------------------ */
-/* A peer's queue drained, by the workers                               */
+/* A peer's queue drained, by the workers and the sender thread         */
 /* ------------------------------------------------------------------ */
 
 static void list_free(struct udco *u, struct udco_batch *b)
@@ -271,9 +288,11 @@ static bool tx_late(const struct pool_peer *q, const struct udco_batch *b)
 	return (peer_by && now >= peer_by) || (key_by && now >= key_by);
 }
 
-/* Send and free @list, waiting for room in the socket */
-static void tx_send(struct udco *u, struct pool_peer *q,
-		    struct udco_batch *list)
+/* Send and free @list, from datagram q->off of its first batch on.  Returns
+ * what a full socket did not take, which is not late
+ */
+static struct udco_batch *tx_send(struct udco *u, struct pool_peer *q,
+				  struct udco_batch *list)
 {
 	struct sockaddr_storage dst;
 	socklen_t dstlen;
@@ -283,14 +302,20 @@ static void tx_send(struct udco *u, struct pool_peer *q,
 	dstlen = q->p->remote_len;
 	pthread_mutex_unlock(&q->remote_lock);
 
-	for (const struct udco_batch *b = list; b; b = b->seq_next) {
-		struct pollfd pf = { .fd = q->p->sockfd, .events = POLLOUT };
-		int off = 0;
+	q->moved = false;
+	while (list) {
+		struct udco_batch *b = list;
+		int off = q->off;
+		bool sent = udp_send(q->p, b, &dst, dstlen, &q->off);
 
-		while (!udp_send(q->p, b, &dst, dstlen, &off) && !tx_late(q, b))
-			poll(&pf, 1, 10); /* short: see tx_late() */
+		q->moved |= q->off > off;
+		if (!sent && !tx_late(q, b))
+			break;
+		list = b->seq_next;
+		q->off = 0;
+		batch_free(u, b);
 	}
-	list_free(u, list);
+	return list;
 }
 
 /* The RX queue's @list is decrypted */
@@ -311,6 +336,17 @@ static void rx_done(struct udco *u, struct udco_batch *list)
 		list_free(u, list);
 }
 
+/* Hand @q, whose socket is full, to the sender thread */
+static void stall_add(struct udco_pool *pool, struct pool_peer *q)
+{
+	peer_get(q->p);
+	pthread_mutex_lock(&pool->stall_lock);
+	q->stall_next = pool->stalled;
+	pool->stalled = q;
+	pthread_cond_signal(&pool->stall_cond);
+	pthread_mutex_unlock(&pool->stall_lock);
+}
+
 /* Put @list, of batches done, back at the head of @s, which is locked */
 static void seq_unpop(struct pool_seq *s, struct udco_batch *list)
 {
@@ -327,8 +363,36 @@ static void seq_unpop(struct pool_seq *s, struct udco_batch *list)
 		s->tail = last;
 }
 
+/* The socket is full, and @q's lock held.  Once it is stuck, the oldest
+ * packets are dropped
+ */
+static void tx_full(struct udco *u, struct pool_peer *q)
+{
+	struct pool_seq *s = &q->tx;
+	int64_t now = os_now_ms();
+
+	if (q->moved || !q->full_since) {
+		q->full_since = now;
+		q->stuck = false;
+	}
+	if (now - q->full_since < POOL_STUCK_MS)
+		return;
+	q->stuck = true;
+	while (s->pkts > POOL_STUCK_PKTS && s->head->seq_next) {
+		struct udco_batch *b = s->head;
+
+		if (!at_load(&b->seq_next->done))
+			break; /* the head has to be done */
+		s->head = b->seq_next;
+		s->batches--;
+		s->pkts -= b->n;
+		q->off = 0;
+		batch_free(u, b);
+	}
+}
+
 /* Drain @s, a queue of @q, of the batches done at its head: under its lock,
- * with draining set, both of which this releases
+ * with draining set, both of which this releases, unless the socket is full
  */
 static void seq_drain(struct udco *u, struct pool_peer *q, struct pool_seq *s)
 {
@@ -355,11 +419,23 @@ static void seq_drain(struct udco *u, struct pool_peer *q, struct pool_seq *s)
 		pthread_cond_broadcast(&s->cond);
 		pthread_mutex_unlock(&s->lock);
 
-		if (s == &q->rx)
+		if (s == &q->rx) {
 			rx_done(u, list);
-		else
-			tx_send(u, q, list);
+			pthread_mutex_lock(&s->lock);
+			continue;
+		}
+		list = tx_send(u, q, list);
 		pthread_mutex_lock(&s->lock);
+		if (list) {
+			seq_unpop(s, list);
+			tx_full(u, q);
+			pthread_cond_broadcast(&s->cond);
+			pthread_mutex_unlock(&s->lock);
+			stall_add(u->pool, q); /* it goes on from there */
+			return;
+		}
+		q->full_since = 0;
+		q->stuck = false;
 	}
 	s->draining = false;
 	pthread_cond_broadcast(&s->cond);
@@ -430,10 +506,54 @@ static void *crypto_worker(void *arg)
 	return NULL;
 }
 
+/* Waits for room in the sockets of the stalled peers, and sends the rest.
+ * Such a peer's queue fills meanwhile, which holds back the tun reader until
+ * the peer is stuck
+ */
+static void *tx_sender(void *arg)
+{
+	struct udco *u = arg;
+	struct udco_pool *pool = u->pool;
+
+	udco_os_thread_name("udco-send");
+	pthread_mutex_lock(&pool->stall_lock);
+	while (pool->stalled || !pool->stall_stop) {
+		struct pool_peer *qs[UDCO_MAX_PEERS];
+		struct pollfd pf[UDCO_MAX_PEERS];
+		int n = 0;
+
+		if (!pool->stalled) {
+			pthread_cond_wait(&pool->stall_cond, &pool->stall_lock);
+			continue;
+		}
+		while (pool->stalled && n < UDCO_MAX_PEERS) {
+			qs[n] = pool->stalled;
+			pool->stalled = qs[n]->stall_next;
+			pf[n] = (struct pollfd){ .fd = qs[n]->p->sockfd,
+						 .events = POLLOUT };
+			n++;
+		}
+		pthread_mutex_unlock(&pool->stall_lock);
+		/* short: others may stall meanwhile */
+		poll(pf, (nfds_t)n, 10);
+		for (int i = 0; i < n; i++) {
+			struct pool_peer *q = qs[i];
+			struct udco_peer *p = q->p;
+
+			pthread_mutex_lock(&q->tx.lock);
+			seq_drain(u, q, &q->tx);
+			peer_put(p);
+		}
+		pthread_mutex_lock(&pool->stall_lock);
+	}
+	pthread_mutex_unlock(&pool->stall_lock);
+	return NULL;
+}
+
 /*
  * Give TX batch @b the peer's key and its packet ids, and queue it.  The tun
- * reader @waits for room.  The caller's thread does not wait: the workers may
- * need it to make room.
+ * reader @waits for room, but not behind a peer that is stuck.  The caller's
+ * thread does not wait: the workers may need it to make room.
  */
 static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 {
@@ -444,10 +564,11 @@ static void tx_submit(struct udco *u, struct udco_batch *b, bool wait)
 
 	pthread_mutex_lock(&s->lock);
 	while (wait && !at_load(&p->dead) && !at_load(&pool->stopping) &&
-	       s->batches + q->back >= POOL_TX_BATCHES)
+	       !q->stuck && s->batches + q->back >= POOL_TX_BATCHES)
 		pthread_cond_wait(&s->cond, &s->lock);
 	if (at_load(&p->dead) || !p->keys[LDCO_KEY_SLOT_PRIMARY] ||
-	    s->batches + q->back >= POOL_TX_BATCHES) {
+	    s->batches + q->back >= POOL_TX_BATCHES ||
+	    (q->stuck && s->pkts + b->n > POOL_STUCK_PKTS)) {
 		pthread_mutex_unlock(&s->lock);
 		batch_free(u, b);
 		return;
@@ -603,7 +724,7 @@ static bool tx_ours(const struct udco_peer *p)
 }
 
 /* @p is not tx_ours(): have the workers send its packets, from @b on, the
- * first one handed back, or NULL
+ * first one handed back, or NULL.  Here just what the socket takes at once
  */
 static void tx_go_direct(struct udco *u, struct udco_peer *p,
 			 struct udco_batch *b)
@@ -673,9 +794,8 @@ void udco_hand_back(struct ldco_context *dco)
 	}
 }
 
-/* Wait until what @p received is judged.  No worker waits on this thread,
- * so this waits for the crypto queue ahead of it, and for sockets that are
- * full.
+/* Wait until what @p received is judged.  No worker waits on this thread or
+ * for a socket, so the crypto queue ahead of it is all this waits for.
  */
 static void rx_wait(struct pool_peer *q)
 {
@@ -879,6 +999,8 @@ int pool_new(struct udco *u)
 	pthread_mutex_init(&pool->cq_lock, NULL);
 	pthread_cond_init(&pool->cq_cond, NULL);
 	pthread_mutex_init(&pool->back_lock, NULL);
+	pthread_mutex_init(&pool->stall_lock, NULL);
+	pthread_cond_init(&pool->stall_cond, NULL);
 	pool->linger = POOL_LINGER_MS;
 	pool->linger_at = os_now_ms();
 	pool->pid = getpid();
@@ -899,7 +1021,7 @@ int pool_start(struct udco *u)
 				      SIGABRT, SIGTRAP, SIGSYS };
 	struct udco_pool *pool = u->pool;
 	sigset_t set, old;
-	int ret = 0;
+	int ret;
 
 	if (!pool)
 		return 0;
@@ -908,6 +1030,8 @@ int pool_start(struct udco *u)
 		sigdelset(&set, faults[i]);
 	pthread_sigmask(SIG_SETMASK, &set, &old);
 
+	ret = pthread_create(&pool->sender, NULL, tx_sender, u);
+	pool->has_sender = !ret;
 	while (!ret && pool->nworkers < pool->want) {
 		struct pool_worker *w = &pool->workers[pool->nworkers];
 
@@ -967,6 +1091,12 @@ void pool_stop(struct udco *u)
 	pthread_mutex_unlock(&pool->cq_lock);
 	for (int i = 0; i < pool->nworkers; i++)
 		pthread_join(pool->workers[i].thread, NULL);
+	pthread_mutex_lock(&pool->stall_lock);
+	pool->stall_stop = true;
+	pthread_cond_signal(&pool->stall_cond);
+	pthread_mutex_unlock(&pool->stall_lock);
+	if (pool->has_sender)
+		pthread_join(pool->sender, NULL);
 
 	/* the packet interface's: ldco_free() makes no callback */
 	while ((b = back_take(pool, NULL, false, NULL)))
@@ -985,6 +1115,8 @@ void pool_free(struct udco *u)
 	pthread_mutex_destroy(&pool->cq_lock);
 	pthread_cond_destroy(&pool->cq_cond);
 	pthread_mutex_destroy(&pool->back_lock);
+	pthread_mutex_destroy(&pool->stall_lock);
+	pthread_cond_destroy(&pool->stall_cond);
 	free(pool);
 	u->pool = NULL;
 }
